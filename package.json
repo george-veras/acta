@@ -46,7 +46,7 @@
     "prepack": "npm run build"
   },
   "type": "module",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "devDependencies": {
     "@types/node": "^22.20.7",
     "typescript": "^5.9.3"

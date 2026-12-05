@@ -25,6 +25,25 @@ The essay that produced Acta: **The state is the body**, by George Véras Valent
 - [Français](https://georgeveras.com/the-state-is-the-body-fr.html)
 - The essay's living document, with its failure cases: [the-state-is-the-body](https://github.com/george-veras/the-state-is-the-body)
 
+## Install
+
+```
+npm install @george-veras/acta
+```
+
+Acta's surface is an MCP server over stdio: transitions are its tools, slices are its
+resources, and one server process serves one seat. Point an MCP client at it (Claude
+Code shown; any MCP client works):
+
+```
+claude mcp add acta -- npx -y @george-veras/acta serve --config <your-config.js> --log <state.jsonl> --seat <seat>
+```
+
+A runnable starter configuration ships in the package at `dist/examples/sketch.js`
+(the SPEC sketch: a queue, a pulse, three seats), so a first session needs no
+configuration of your own. A configuration is a plain module exporting a `defineActa`
+result; [SPEC.md](SPEC.md) is the contract.
+
 ## Contributing
 
 Corrections, counterexamples and design criticism are the contribution this project needs most at this stage. See [CONTRIBUTING.md](CONTRIBUTING.md). The Discussions tab is the common place for the design debate; Issues are for named defects in the proposal, each with its receipt.
