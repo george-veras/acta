@@ -12,7 +12,7 @@ In Latin, acta are the things done and recorded. In Portuguese, an ata is the of
 
 ## Status
 
-Design proposal, December 2026. The full design, its open questions and its build order live in [PROPOSAL.md](PROPOSAL.md). Acta is being developed in the open from a running reference operation: a one-person software company whose agent team coordinates through shared state files today, and whose field laws Acta generalizes.
+Design proposal, December 2026. Acta claims no new science: it is a proposed interpretation of established results in coordination and state management, restated as a discipline for teams of language-model agents. The full design, its open questions and its build order live in [PROPOSAL.md](PROPOSAL.md). Acta is being developed in the open from a running reference operation: a one-person software company whose agent team coordinates through shared state files today, and whose field laws Acta generalizes.
 
 Documentation lives at [acta.works](https://acta.works).
 
