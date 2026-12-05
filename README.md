@@ -14,6 +14,8 @@ In Latin, acta are the things done and recorded. In Portuguese, an ata is the of
 
 Design proposal, December 2026. The full design, its open questions and its build order live in [PROPOSAL.md](PROPOSAL.md). Acta is being developed in the open from a running reference operation: a one-person software company whose agent team coordinates through shared state files today, and whose field laws Acta generalizes.
 
+Documentation lives at [acta.works](https://acta.works).
+
 ## Where it comes from
 
 The essay that produced Acta: **The state is the body**, by George Véras Valentim.
