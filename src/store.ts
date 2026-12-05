@@ -1,4 +1,5 @@
-import type { ActaConfig } from "./config.ts";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import type { ActaConfig, EffectDecl } from "./config.ts";
 import { validate } from "./validate.ts";
 import { Log, type LogRecord, type Snapshot } from "./log.ts";
 
@@ -13,13 +14,32 @@ export interface SliceRead {
 
 interface ActaOptions {
   logPath?: string;
+  // Where the effect bookkeeping (idempotency keys) persists.
+  // Defaults to "<logPath>.effects.json"; in-memory when no log.
+  effectsPath?: string;
   now?: () => Date;
 }
 
-// The Acta core (SPEC S1): one store, divided into slices; every write
-// a named transition, serialized through a single commit queue,
-// appended to an append-only log, and assigned the next version.
-// There is no other write path: state changes only inside commit().
+interface EffectRunRecord {
+  status: "done" | "failed";
+  at: string;
+  error?: string;
+}
+
+// A pathological configuration can cascade effects without bound (each
+// effect emitting a transition that retriggers itself at a new
+// version, each version a fresh idempotency key). The engine caps the
+// runs in one unbroken cascade; anything past the cap is recorded as
+// failed with the cap as its reason, never silently dropped.
+const MAX_CASCADE_RUNS = 64;
+
+// The Acta core (SPEC S1) plus the effects engine (SPEC S3): one
+// store, divided into slices; every write a named transition,
+// serialized through a single commit queue, appended to an append-only
+// log, and assigned the next version. After each commit, the effects
+// subscribed to the changed slice run, once per version. There is no
+// other write path: state changes only inside commit(), and effects
+// write only by proposing transitions through that same path.
 export class Acta {
   private config: ActaConfig;
   private state: Record<string, unknown>;
@@ -28,6 +48,11 @@ export class Acta {
   private log: Log | null;
   private now: () => Date;
   private queue: Promise<unknown>;
+  private fxQueue: Promise<unknown>;
+  private fxBook: Map<string, EffectRunRecord>;
+  private fxPath: string | null;
+  private fxCascade: number;
+  private fxPending: number;
 
   constructor(config: ActaConfig, options: ActaOptions = {}) {
     this.config = config;
@@ -44,6 +69,19 @@ export class Acta {
     this.log = options.logPath ? new Log(options.logPath) : null;
     this.now = options.now ?? (() => new Date());
     this.queue = Promise.resolve();
+    this.fxQueue = Promise.resolve();
+    this.fxCascade = 0;
+    this.fxPending = 0;
+    this.fxPath =
+      options.effectsPath ?? (options.logPath ? options.logPath + ".effects.json" : null);
+    this.fxBook = new Map();
+    if (this.fxPath && existsSync(this.fxPath)) {
+      const parsed = JSON.parse(readFileSync(this.fxPath, "utf8")) as Record<
+        string,
+        EffectRunRecord
+      >;
+      for (const [key, value] of Object.entries(parsed)) this.fxBook.set(key, value);
+    }
     if (this.log) {
       const existing = this.log.readAll();
       if (existing.length > 0) {
@@ -51,6 +89,10 @@ export class Acta {
         this.state = replayed.state;
         this.version = replayed.version;
         this.seq = existing.length;
+        // At-least-once recovery: versions committed before a crash
+        // whose effects never ran (or were never recorded) are due
+        // again at boot. The bookkeeping is what makes "again" safe.
+        for (const record of existing) this.scheduleEffects(record);
       }
     }
   }
@@ -82,6 +124,16 @@ export class Acta {
       () => undefined,
     );
     return result;
+  }
+
+  // Resolves when every effect due for the versions committed so far
+  // has run, including cascades those effects caused.
+  async settle(): Promise<void> {
+    let tail: Promise<unknown>;
+    do {
+      tail = this.fxQueue;
+      await tail;
+    } while (tail !== this.fxQueue);
   }
 
   private commit(
@@ -138,7 +190,93 @@ export class Acta {
     this.version = record.version;
     this.seq = record.seq;
     if (this.log) this.log.append(record);
+    this.scheduleEffects(record);
     return { ok: true, version: this.version, record };
+  }
+
+  private dueEffects(record: LogRecord): EffectDecl[] {
+    return (this.config.effects ?? []).filter((effect) => {
+      if (effect.reads !== record.slice) return false;
+      if (effect.after && !effect.after.includes(record.transition)) return false;
+      return !this.fxBook.has(`${effect.name}@${record.version}`);
+    });
+  }
+
+  private scheduleEffects(record: LogRecord): void {
+    for (const effect of this.dueEffects(record)) {
+      this.fxPending += 1;
+      const run = () => this.runEffect(effect, record);
+      this.fxQueue = this.fxQueue.then(run, run);
+    }
+  }
+
+  private async runEffect(effect: EffectDecl, record: LogRecord): Promise<void> {
+    try {
+      await this.runEffectBody(effect, record);
+    } finally {
+      this.fxPending -= 1;
+      if (this.fxPending === 0) this.fxCascade = 0;
+    }
+  }
+
+  private async runEffectBody(effect: EffectDecl, record: LogRecord): Promise<void> {
+    const key = `${effect.name}@${record.version}`;
+    if (this.fxBook.has(key)) return;
+    this.fxCascade += 1;
+    if (this.fxCascade > MAX_CASCADE_RUNS) {
+      this.recordEffect(key, {
+        status: "failed",
+        at: this.now().toISOString(),
+        error: `cascade limit of ${MAX_CASCADE_RUNS} effect runs exceeded`,
+      });
+      return;
+    }
+    try {
+      await effect.run({
+        version: record.version,
+        record: {
+          seat: record.seat,
+          transition: record.transition,
+          slice: record.slice,
+          payload: structuredClone(record.payload),
+        },
+        read: (slice) => this.read(slice),
+        emit: async (transition, payload) => {
+          const outcome = await this.propose(effect.seat, transition, payload);
+          return outcome.ok
+            ? { ok: true, version: outcome.version }
+            : { ok: false, reason: outcome.reason };
+        },
+      });
+      this.recordEffect(key, { status: "done", at: this.now().toISOString() });
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : String(caught);
+      this.recordEffect(key, { status: "failed", at: this.now().toISOString(), error: message });
+      if (effect.failureTransition) {
+        // The failure enters the state as a transition, through the
+        // same commit path as everything else. If even that commit is
+        // refused, the bookkeeping above is the record of the failure.
+        await this.propose(effect.seat, effect.failureTransition, {
+          effect: effect.name,
+          version: record.version,
+          error: message,
+        });
+      }
+    }
+  }
+
+  private recordEffect(key: string, entry: EffectRunRecord): void {
+    this.fxBook.set(key, entry);
+    if (this.fxPath) {
+      const all: Record<string, EffectRunRecord> = {};
+      for (const [k, v] of this.fxBook) all[k] = v;
+      writeFileSync(this.fxPath, JSON.stringify(all, null, 2) + "\n", "utf8");
+    }
+  }
+
+  // The recorded outcome of one (effect, version) pair, if it ran.
+  effectOutcome(effectName: string, version: number): EffectRunRecord | undefined {
+    return this.fxBook.get(`${effectName}@${version}`);
   }
 
   snapshot(): Snapshot {

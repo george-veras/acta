@@ -1,5 +1,12 @@
 export { Acta, type ProposeResult, type SliceRead } from "./store.ts";
-export { defineActa, type ActaConfig, type Guard, type Apply } from "./config.ts";
+export {
+  defineActa,
+  type ActaConfig,
+  type Guard,
+  type Apply,
+  type EffectDecl,
+  type EffectContext,
+} from "./config.ts";
 export { Log, writeSnapshot, readSnapshot, type LogRecord, type Snapshot } from "./log.ts";
 export { validate, type Schema, type ValidationResult } from "./validate.ts";
 export { startMcpServer } from "./mcp.ts";
