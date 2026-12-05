@@ -1,0 +1,4 @@
+export { Acta, type ProposeResult, type SliceRead } from "./store.ts";
+export { defineActa, type ActaConfig, type Guard, type Apply } from "./config.ts";
+export { Log, writeSnapshot, readSnapshot, type LogRecord, type Snapshot } from "./log.ts";
+export { validate, type Schema, type ValidationResult } from "./validate.ts";
