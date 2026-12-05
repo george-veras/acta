@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import type { ActaConfig, EffectDecl } from "./config.ts";
+import type { ActaConfig, DeadlineDecl, EffectDecl } from "./config.ts";
 import { validate } from "./validate.ts";
 import { Log, type LogRecord, type Snapshot } from "./log.ts";
 
@@ -17,7 +17,31 @@ interface ActaOptions {
   // Where the effect bookkeeping (idempotency keys) persists.
   // Defaults to "<logPath>.effects.json"; in-memory when no log.
   effectsPath?: string;
+  // Where the deadline registry persists. Defaults to
+  // "<logPath>.deadlines.json"; in-memory when no log.
+  deadlinesPath?: string;
   now?: () => Date;
+}
+
+export type DeadlineStatus = "open" | "satisfied" | "expired";
+
+interface DeadlineRecord extends DeadlineDecl {
+  registeredAtVersion: number;
+  status: DeadlineStatus;
+  resolvedAtVersion?: number;
+}
+
+// Shallow payload matching for deadline satisfaction: every key of
+// the declared subset must be present in the record's payload with a
+// deeply equal value. No subset declared means any commit of the
+// awaited transition satisfies.
+function payloadMatches(payload: unknown, subset?: Record<string, unknown>): boolean {
+  if (!subset) return true;
+  if (typeof payload !== "object" || payload === null) return false;
+  const record = payload as Record<string, unknown>;
+  return Object.entries(subset).every(
+    ([key, value]) => JSON.stringify(record[key]) === JSON.stringify(value),
+  );
 }
 
 interface EffectRunRecord {
@@ -53,6 +77,8 @@ export class Acta {
   private fxPath: string | null;
   private fxCascade: number;
   private fxPending: number;
+  private dlBook: Map<string, DeadlineRecord>;
+  private dlPath: string | null;
 
   constructor(config: ActaConfig, options: ActaOptions = {}) {
     this.config = config;
@@ -82,6 +108,16 @@ export class Acta {
       >;
       for (const [key, value] of Object.entries(parsed)) this.fxBook.set(key, value);
     }
+    this.dlPath =
+      options.deadlinesPath ?? (options.logPath ? options.logPath + ".deadlines.json" : null);
+    this.dlBook = new Map();
+    if (this.dlPath && existsSync(this.dlPath)) {
+      const parsed = JSON.parse(readFileSync(this.dlPath, "utf8")) as Record<
+        string,
+        DeadlineRecord
+      >;
+      for (const [key, value] of Object.entries(parsed)) this.dlBook.set(key, value);
+    }
     if (this.log) {
       const existing = this.log.readAll();
       if (existing.length > 0) {
@@ -93,6 +129,10 @@ export class Acta {
         // whose effects never ran (or were never recorded) are due
         // again at boot. The bookkeeping is what makes "again" safe.
         for (const record of existing) this.scheduleEffects(record);
+        // Deadline satisfaction is derived from the log, so a
+        // deadline satisfied before a restart is still satisfied
+        // after it, with no bookkeeping to trust.
+        for (const record of existing) this.markSatisfied(record);
       }
     }
   }
@@ -115,9 +155,9 @@ export class Acta {
     seat: string,
     transition: string,
     payload: unknown,
-    opts: { baseVersion?: number } = {},
+    opts: { baseVersion?: number; token?: string } = {},
   ): Promise<ProposeResult> {
-    const run = () => this.commit(seat, transition, payload, opts.baseVersion);
+    const run = () => this.commit(seat, transition, payload, opts.baseVersion, opts.token);
     const result = this.queue.then(run, run);
     this.queue = result.then(
       () => undefined,
@@ -141,16 +181,30 @@ export class Acta {
     transitionName: string,
     payload: unknown,
     baseVersion?: number,
+    token?: string,
   ): ProposeResult {
     const decl = this.config.transitions[transitionName];
     if (!decl) return { ok: false, reason: `unknown transition "${transitionName}"` };
     if (!(seat in this.config.seats)) {
       return { ok: false, reason: `unknown seat "${seat}"` };
     }
+    const seatDecl = this.config.seats[seat];
+    if (seatDecl.token !== undefined && token !== seatDecl.token) {
+      return { ok: false, reason: `seat "${seat}" requires its token` };
+    }
     if (!decl.seats.includes(seat)) {
       return {
         ok: false,
         reason: `seat "${seat}" may not emit transition "${transitionName}"`,
+      };
+    }
+    if (
+      seatDecl.manifest &&
+      !seatDecl.manifest.transitions.includes(transitionName)
+    ) {
+      return {
+        ok: false,
+        reason: `seat "${seat}" manifest does not include transition "${transitionName}"`,
       };
     }
     if (baseVersion !== undefined && baseVersion !== this.version) {
@@ -190,8 +244,101 @@ export class Acta {
     this.version = record.version;
     this.seq = record.seq;
     if (this.log) this.log.append(record);
+    this.markSatisfied(record);
     this.scheduleEffects(record);
     return { ok: true, version: this.version, record };
+  }
+
+  // Register a deadline against the current version. Refusals come
+  // back as data, like proposal refusals: a duplicate name, an
+  // undeclared transition, a seat the expiry transition does not
+  // allow, or a due time that does not parse.
+  registerDeadline(decl: DeadlineDecl): { ok: boolean; reason?: string } {
+    if (this.dlBook.has(decl.name)) {
+      return { ok: false, reason: `deadline "${decl.name}" is already registered` };
+    }
+    if (!(decl.awaiting in this.config.transitions)) {
+      return { ok: false, reason: `unknown transition "${decl.awaiting}"` };
+    }
+    const expiry = this.config.transitions[decl.expiryTransition];
+    if (!expiry) {
+      return { ok: false, reason: `unknown transition "${decl.expiryTransition}"` };
+    }
+    if (!(decl.seat in this.config.seats)) {
+      return { ok: false, reason: `unknown seat "${decl.seat}"` };
+    }
+    if (!expiry.seats.includes(decl.seat)) {
+      return {
+        ok: false,
+        reason: `seat "${decl.seat}" may not emit transition "${decl.expiryTransition}"`,
+      };
+    }
+    if (Number.isNaN(Date.parse(decl.dueAt))) {
+      return { ok: false, reason: `deadline "${decl.name}" has an unparseable dueAt` };
+    }
+    this.dlBook.set(decl.name, {
+      ...decl,
+      registeredAtVersion: this.version,
+      status: "open",
+    });
+    this.persistDeadlines();
+    return { ok: true };
+  }
+
+  deadlineStatus(name: string): DeadlineStatus | undefined {
+    return this.dlBook.get(name)?.status;
+  }
+
+  // The server's one clock act, and it is deliberately explicit:
+  // embedders call this on their own cadence (the MCP server, a
+  // timer, a test with an injected clock), and every commit path can
+  // rely on satisfaction already being marked. Each open deadline
+  // whose due time has passed writes its expiry transition by itself,
+  // through the commit queue; a refused expiry stays open and the
+  // refusal is returned, so the next check retries it in the open.
+  async checkDeadlines(): Promise<{ name: string; result: ProposeResult }[]> {
+    const nowMs = this.now().getTime();
+    const outcomes: { name: string; result: ProposeResult }[] = [];
+    for (const deadline of this.dlBook.values()) {
+      if (deadline.status !== "open") continue;
+      if (Date.parse(deadline.dueAt) > nowMs) continue;
+      const result = await this.propose(
+        deadline.seat,
+        deadline.expiryTransition,
+        deadline.payload ?? { deadline: deadline.name },
+      );
+      outcomes.push({ name: deadline.name, result });
+      if (result.ok) {
+        deadline.status = "expired";
+        deadline.resolvedAtVersion = result.version;
+        this.persistDeadlines();
+      }
+    }
+    return outcomes;
+  }
+
+  private markSatisfied(record: LogRecord): void {
+    let changed = false;
+    for (const deadline of this.dlBook.values()) {
+      if (
+        deadline.status === "open" &&
+        deadline.awaiting === record.transition &&
+        record.version > deadline.registeredAtVersion &&
+        payloadMatches(record.payload, deadline.matchPayload)
+      ) {
+        deadline.status = "satisfied";
+        deadline.resolvedAtVersion = record.version;
+        changed = true;
+      }
+    }
+    if (changed) this.persistDeadlines();
+  }
+
+  private persistDeadlines(): void {
+    if (!this.dlPath) return;
+    const all: Record<string, DeadlineRecord> = {};
+    for (const [k, v] of this.dlBook) all[k] = v;
+    writeFileSync(this.dlPath, JSON.stringify(all, null, 2) + "\n", "utf8");
   }
 
   private dueEffects(record: LogRecord): EffectDecl[] {

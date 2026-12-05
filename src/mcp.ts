@@ -75,7 +75,7 @@ export function startMcpServer(acta: Acta, config: ActaConfig, seat: string): vo
       case "tools/call": {
         const name = params.name as string;
         const args = (params.arguments ?? {}) as unknown;
-        void acta.propose(seat, name, args).then((outcome) => {
+        void acta.propose(seat, name, args, { token: process.env.ACTA_SEAT_TOKEN }).then((outcome) => {
           if (outcome.ok) {
             process.stdout.write(
               result(id as string | number, {

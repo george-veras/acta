@@ -24,9 +24,36 @@ export interface TransitionDecl {
 }
 
 export interface SeatDecl {
-  // Token authentication lands in S4. In S1 a seat is a declared name;
-  // a transition refuses any seat outside its own list.
+  // S4: a seat may carry a token and a manifest. When a token is
+  // declared, a proposal as that seat must present it (propose's
+  // opts.token, or ACTA_SEAT_TOKEN for the MCP server) or the commit
+  // refuses with the reason. The manifest is the seat's own declared
+  // scope: the transitions it may ever emit, enforced on top of each
+  // transition's own seat list, so a seat narrowed by its manifest is
+  // refused even where a transition would otherwise allow it.
   token?: string;
+  manifest?: { transitions: string[] };
+}
+
+// A deadline (SPEC S4): registered against the state, naming the
+// transition it awaits (the deposit) and the transition the server
+// writes by itself when the due time passes without that deposit
+// (the expiry). The expiry is proposed as the deadline's seat through
+// the same commit path as everything else. Satisfaction is derived
+// from the log: a commit of the awaited transition after the
+// registration version satisfies the deadline forever. matchPayload
+// narrows satisfaction to the deposits that are actually this
+// deadline's: the awaited record's payload must carry every key of
+// matchPayload with an equal value (a deadline for one front's
+// deposit is not satisfied by another front's).
+export interface DeadlineDecl {
+  name: string;
+  dueAt: string;
+  awaiting: string;
+  matchPayload?: Record<string, unknown>;
+  expiryTransition: string;
+  seat: string;
+  payload?: unknown;
 }
 
 // An effect (SPEC S3): declared server-side, subscribed to a slice,
@@ -62,6 +89,19 @@ export interface ActaConfig {
 }
 
 export function defineActa(config: ActaConfig): ActaConfig {
+  for (const [seatName, seat] of Object.entries(config.seats)) {
+    for (const transition of seat.manifest?.transitions ?? []) {
+      const decl = config.transitions[transition];
+      if (!decl) {
+        throw new Error(`seat "${seatName}" manifest names undeclared transition "${transition}"`);
+      }
+      if (!decl.seats.includes(seatName)) {
+        throw new Error(
+          `seat "${seatName}" manifest promises transition "${transition}", which does not allow that seat`,
+        );
+      }
+    }
+  }
   for (const [name, decl] of Object.entries(config.transitions)) {
     if (!(decl.slice in config.slices)) {
       throw new Error(`transition "${name}" writes undeclared slice "${decl.slice}"`);
