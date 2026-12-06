@@ -1,4 +1,7 @@
 import { createInterface } from "node:readline";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ActaConfig } from "./config.ts";
 import type { Acta } from "./store.ts";
 
@@ -13,6 +16,26 @@ import type { Acta } from "./store.ts";
 // returns as a tool error carrying the reason as data.
 
 const SUPPORTED_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18"];
+
+// The server reports the package's own version, read from the
+// package.json that ships with it: ../package.json from the source
+// tree, ../../package.json from the compiled dist layout. A version
+// hardcoded here once drifted a full release behind the package.
+function packageVersion(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (const candidate of [join(here, "..", "package.json"), join(here, "..", "..", "package.json")]) {
+    if (!existsSync(candidate)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(candidate, "utf8")) as { version?: string };
+      if (parsed.version) return parsed.version;
+    } catch {
+      // keep looking
+    }
+  }
+  return "0.0.0";
+}
+
+const SERVER_VERSION = packageVersion();
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -54,7 +77,7 @@ export function startMcpServer(acta: Acta, config: ActaConfig, seat: string): vo
           result(id as string | number, {
             protocolVersion,
             capabilities: { tools: {}, resources: {} },
-            serverInfo: { name: "acta", version: "0.0.1" },
+            serverInfo: { name: "acta", version: SERVER_VERSION },
           }),
         );
         return;

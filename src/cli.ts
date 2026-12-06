@@ -3,11 +3,18 @@
 // seats, and the last N log records.
 // acta replay: fold the log and print the state at any version.
 // acta serve: run the MCP server over stdio, serving one seat.
+// acta call: the one-shot client. Spawn the server for one seat,
+// propose one transition, print the outcome as JSON, and exit:
+// exit 0 on a commit, 1 on a refusal (the reason is in the output),
+// 2 when an awaited verdict did not land within --timeout.
 //
 // Usage:
 //   acta inspect --config <config.ts> --log <log.jsonl> [--tail 10]
 //   acta replay  --config <config.ts> --log <log.jsonl> [--to <version>]
 //   acta serve   --config <config.ts> --log <log.jsonl> --seat <seat>
+//   acta call    --config <config.ts> --log <log.jsonl> --seat <seat>
+//                --transition <name> --payload '<json>'
+//                [--token <token>] [--await <t1,t2>] [--timeout <ms>]
 
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -15,6 +22,7 @@ import type { ActaConfig } from "./config.ts";
 import { Acta } from "./store.ts";
 import { Log } from "./log.ts";
 import { startMcpServer } from "./mcp.ts";
+import { ActaClient, awaitTransition } from "./client.ts";
 
 function arg(flag: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -35,7 +43,7 @@ const configPath = arg("--config");
 const logPath = arg("--log");
 if (!command || !configPath || !logPath) {
   console.error(
-    "usage: acta <inspect|replay|serve> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S]",
+    "usage: acta <inspect|replay|serve|call> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS]",
   );
   process.exit(2);
 }
@@ -54,6 +62,54 @@ if (command === "serve") {
   }
   const acta = new Acta(config, { logPath });
   startMcpServer(acta, config, seat);
+} else if (command === "call") {
+  const seat = arg("--seat") ?? process.env.ACTA_SEAT;
+  const transition = arg("--transition");
+  const payloadRaw = arg("--payload");
+  if (!seat || !transition || payloadRaw === undefined) {
+    console.error(
+      "acta call needs --seat <seat>, --transition <name> and --payload '<json>'",
+    );
+    process.exit(2);
+  }
+  if (!(seat in config.seats)) {
+    console.error(`unknown seat "${seat}"`);
+    process.exit(2);
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(payloadRaw);
+  } catch {
+    console.error("--payload is not valid JSON");
+    process.exit(2);
+  }
+  const client = new ActaClient({
+    config: configPath,
+    log: logPath,
+    seat,
+    token: arg("--token") ?? process.env.ACTA_SEAT_TOKEN,
+  });
+  try {
+    await client.initialize();
+    const outcome = await client.call(transition, payload);
+    console.log(JSON.stringify(outcome));
+    if (!outcome.ok) process.exit(1);
+    const awaitArg = arg("--await");
+    if (awaitArg) {
+      const session =
+        typeof payload === "object" && payload !== null
+          ? (payload as { session?: string }).session
+          : undefined;
+      const record = await awaitTransition(logPath, awaitArg.split(","), {
+        session,
+        timeoutMs: Number(arg("--timeout") ?? "30000"),
+      });
+      console.log(JSON.stringify({ awaited: record }));
+      if (!record) process.exit(2);
+    }
+  } finally {
+    await client.close();
+  }
 } else if (command === "inspect") {
   const records = new Log(logPath).readAll();
   const { version } = Acta.replay(config, records);

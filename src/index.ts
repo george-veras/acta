@@ -11,3 +11,4 @@ export {
 export { Log, writeSnapshot, readSnapshot, type LogRecord, type Snapshot } from "./log.ts";
 export { validate, type Schema, type ValidationResult } from "./validate.ts";
 export { startMcpServer } from "./mcp.ts";
+export { ActaClient, awaitTransition, type ActaClientOptions, type CallOutcome } from "./client.ts";
