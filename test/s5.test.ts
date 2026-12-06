@@ -1,9 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ActaClient, awaitTransition } from "../src/client.ts";
+
+const execFileAsync = promisify(execFile);
+
+async function runCli(args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync(process.execPath, ["src/cli.ts", ...args], {
+    cwd: new URL("..", import.meta.url).pathname,
+  });
+  return stdout.trim();
+}
 
 // S5 preparation acceptance: the launcher flow end to end through
 // the shipped one-shot client. A wrapper deposits its session; the
@@ -99,6 +110,54 @@ test("one-shot client: deposit, effect verdict, refusal, failed verdict", async 
     assert.equal(deposits.filter((d) => d.verdict === "failed").length, 1);
   } finally {
     await reader.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("deadline commands: a registered deadline whose deposit never comes writes its own expiry", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-s5-dl-"));
+  const logPath = join(dir, "log.jsonl");
+  try {
+    const registered = await runCli([
+      "deadline",
+      "--config", configPath,
+      "--log", logPath,
+      "--name", "ghost-front-deposit",
+      "--due", new Date(Date.now() - 1000).toISOString(),
+      "--awaiting", "deposit",
+      "--match", "session=ghost-front",
+      "--expiry", "depositMissed",
+      "--seat", "watcher",
+    ]);
+    assert.equal(JSON.parse(registered).ok, true);
+
+    const checked = await runCli([
+      "check-deadlines",
+      "--config", configPath,
+      "--log", logPath,
+    ]);
+    const outcomes = JSON.parse(checked) as { name: string; ok: boolean }[];
+    assert.equal(outcomes.length, 1);
+    assert.equal(outcomes[0].name, "ghost-front-deposit");
+    assert.equal(outcomes[0].ok, true);
+
+    const reader = new ActaClient({ config: configPath, log: logPath, seat: "watcher" });
+    try {
+      await reader.initialize();
+      const missed = await reader.read("missed");
+      assert.deepEqual((missed.value as { missed: string[] }).missed, ["ghost-front-deposit"]);
+    } finally {
+      await reader.close();
+    }
+
+    // The expiry wrote exactly once: a second check finds nothing due.
+    const rechecked = await runCli([
+      "check-deadlines",
+      "--config", configPath,
+      "--log", logPath,
+    ]);
+    assert.deepEqual(JSON.parse(rechecked), []);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

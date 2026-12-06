@@ -7,6 +7,10 @@
 // propose one transition, print the outcome as JSON, and exit:
 // exit 0 on a commit, 1 on a refusal (the reason is in the output),
 // 2 when an awaited verdict did not land within --timeout.
+// acta deadline: register a deadline against the log (the
+// embedder's registration act, S4) and print the outcome.
+// acta check-deadlines: the embedder's one clock act: write the
+// expiry transition of every open, due, unsatisfied deadline.
 //
 // Usage:
 //   acta inspect --config <config.ts> --log <log.jsonl> [--tail 10]
@@ -15,6 +19,10 @@
 //   acta call    --config <config.ts> --log <log.jsonl> --seat <seat>
 //                --transition <name> --payload '<json>'
 //                [--token <token>] [--await <t1,t2>] [--timeout <ms>]
+//   acta deadline --config <config.ts> --log <log.jsonl> --name <name>
+//                --due <iso> --awaiting <transition> --expiry <transition>
+//                --seat <seat> [--match <k=v,k=v>] [--payload '<json>']
+//   acta check-deadlines --config <config.ts> --log <log.jsonl>
 
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -43,7 +51,7 @@ const configPath = arg("--config");
 const logPath = arg("--log");
 if (!command || !configPath || !logPath) {
   console.error(
-    "usage: acta <inspect|replay|serve|call> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS]",
+    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...]",
   );
   process.exit(2);
 }
@@ -110,6 +118,56 @@ if (command === "serve") {
   } finally {
     await client.close();
   }
+} else if (command === "deadline") {
+  const name = arg("--name");
+  const dueAt = arg("--due");
+  const awaiting = arg("--awaiting");
+  const expiry = arg("--expiry");
+  const seat = arg("--seat");
+  if (!name || !dueAt || !awaiting || !expiry || !seat) {
+    console.error(
+      "acta deadline needs --name, --due <iso>, --awaiting <transition>, --expiry <transition> and --seat <seat>",
+    );
+    process.exit(2);
+  }
+  const matchRaw = arg("--match");
+  const matchPayload = matchRaw
+    ? Object.fromEntries(
+        matchRaw.split(",").map((pair) => {
+          const index = pair.indexOf("=");
+          return [pair.slice(0, index), pair.slice(index + 1)];
+        }),
+      )
+    : undefined;
+  const payloadRaw = arg("--payload");
+  const acta = new Acta(config, { logPath });
+  const outcome = acta.registerDeadline({
+    name,
+    dueAt,
+    awaiting,
+    matchPayload,
+    expiryTransition: expiry,
+    seat,
+    payload: payloadRaw === undefined ? undefined : JSON.parse(payloadRaw),
+  });
+  await acta.settle();
+  console.log(JSON.stringify(outcome));
+  if (!outcome.ok) process.exit(1);
+} else if (command === "check-deadlines") {
+  const acta = new Acta(config, { logPath });
+  const outcomes = await acta.checkDeadlines();
+  await acta.settle();
+  console.log(
+    JSON.stringify(
+      outcomes.map((outcome) => ({
+        name: outcome.name,
+        ok: outcome.result.ok,
+        ...(outcome.result.ok
+          ? { version: outcome.result.version }
+          : { reason: outcome.result.reason }),
+      })),
+    ),
+  );
 } else if (command === "inspect") {
   const records = new Log(logPath).readAll();
   const { version } = Acta.replay(config, records);
