@@ -1,0 +1,383 @@
+import { existsSync, readFileSync } from "node:fs";
+import { Log, type LogRecord } from "./log.ts";
+
+// The Corpus inspector: a read over an operation log, nothing
+// more. It folds the log (and the deadline registry that persists
+// beside it, "<log>.deadlines.json") into the state of the
+// sessions the log names: who deposited, whose deposit was
+// verified, whose verification failed, and what became of each
+// registered deadline. It never writes to the log and never
+// proposes a transition; it is the reading surface the SPEC's
+// replay already promises, shaped for the launcher operation of
+// S5: one card per session, one line per deadline.
+//
+// The fold trusts the log over the registry's stored status, the
+// same rule the store itself keeps: satisfaction is derived from
+// the log, so a registry whose status went stale beside a moving
+// log cannot mislead the reader. A deadline the log proves
+// satisfied or expired is reported so; the registry contributes
+// the registrations (name, due time, awaited transition), which
+// are the embedder's act and never enter the log as records.
+
+export interface InspectedDeposit {
+  seq: number;
+  at: string;
+  seat: string;
+  report?: string;
+  head?: string;
+}
+
+export type InspectedVerdict = "verified" | "failed" | "pending" | "not-deposited";
+
+export interface InspectedSession {
+  session: string;
+  deposit: InspectedDeposit | null;
+  verdict: InspectedVerdict;
+  verdictAt?: string;
+  verdictSeat?: string;
+  verificationError?: string;
+  deadlines: InspectedDeadline[];
+}
+
+export type InspectedDeadlineStatus = "satisfied" | "missed" | "open";
+
+export interface InspectedDeadline {
+  name: string;
+  status: InspectedDeadlineStatus;
+  dueAt?: string;
+  awaiting?: string;
+  expiryTransition?: string;
+  seat?: string;
+  session?: string;
+  resolvedAt?: string;
+}
+
+// One registration as the store persists it beside the log
+// (src/store.ts, DeadlineRecord): the declaration plus the
+// version it was registered against and the store's own status.
+// The fold re-derives the status from the log; the stored one is
+// read only as the fallback for a deadline no log record resolves.
+interface DeadlineRegistration {
+  name: string;
+  dueAt: string;
+  awaiting: string;
+  matchPayload?: Record<string, unknown>;
+  expiryTransition: string;
+  seat: string;
+  payload?: unknown;
+  registeredAtVersion: number;
+  status: "open" | "satisfied" | "expired";
+  resolvedAtVersion?: number;
+}
+
+export interface Inspection {
+  logPath: string;
+  entries: number;
+  records: LogRecord[];
+  sessions: InspectedSession[];
+  deadlines: InspectedDeadline[];
+}
+
+function asRecord(payload: unknown): Record<string, unknown> | null {
+  return typeof payload === "object" && payload !== null
+    ? (payload as Record<string, unknown>)
+    : null;
+}
+
+function stringField(payload: unknown, key: string): string | undefined {
+  const record = asRecord(payload);
+  const value = record?.[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+// Shallow payload matching, the store's own rule for deadline
+// satisfaction (src/store.ts): every key of the declared subset
+// must be present in the record's payload with a deeply equal
+// value; no subset means any commit of the awaited transition
+// satisfies.
+function payloadMatches(payload: unknown, subset?: Record<string, unknown>): boolean {
+  if (!subset) return true;
+  const record = asRecord(payload);
+  if (!record) return false;
+  return Object.entries(subset).every(
+    ([key, value]) => JSON.stringify(record[key]) === JSON.stringify(value),
+  );
+}
+
+export function readDeadlineRegistry(logPath: string): DeadlineRegistration[] {
+  const path = logPath + ".deadlines.json";
+  if (!existsSync(path)) return [];
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<
+    string,
+    DeadlineRegistration
+  >;
+  return Object.values(parsed);
+}
+
+// Fold a log (and, when given, its deadline registrations) into
+// the sessions and deadlines it proves. Sessions appear in the
+// order the log first names them; a session known only from a
+// deadline's match (the deposit that never came) still earns its
+// card, with no deposit and the deadline standing on it.
+export function foldLog(
+  logPath: string,
+  records: LogRecord[],
+  registrations: DeadlineRegistration[] = [],
+): Inspection {
+  const sessions = new Map<string, InspectedSession>();
+  const sessionOf = (name: string): InspectedSession => {
+    let found = sessions.get(name);
+    if (!found) {
+      found = { session: name, deposit: null, verdict: "not-deposited", deadlines: [] };
+      sessions.set(name, found);
+    }
+    return found;
+  };
+
+  for (const record of records) {
+    const session = stringField(record.payload, "session");
+    if (record.transition === "deposit" && session) {
+      const card = sessionOf(session);
+      if (!card.deposit) {
+        card.deposit = {
+          seq: record.seq,
+          at: record.at,
+          seat: record.seat,
+          report: stringField(record.payload, "report"),
+          head: stringField(record.payload, "head"),
+        };
+        if (card.verdict === "not-deposited") card.verdict = "pending";
+      }
+    } else if (record.transition === "verified" && session) {
+      const card = sessionOf(session);
+      if (card.verdict === "pending" || card.verdict === "not-deposited") {
+        card.verdict = "verified";
+        card.verdictAt = record.at;
+        card.verdictSeat = record.seat;
+      }
+    } else if (record.transition === "verificationFailed" && session) {
+      const card = sessionOf(session);
+      if (card.verdict === "pending" || card.verdict === "not-deposited") {
+        card.verdict = "failed";
+        card.verdictAt = record.at;
+        card.verdictSeat = record.seat;
+        card.verificationError = stringField(record.payload, "error");
+      }
+    }
+  }
+
+  const deadlines: InspectedDeadline[] = [];
+  const byName = new Map<string, InspectedDeadline>();
+  const expiryRecordOf = (registration: DeadlineRegistration): LogRecord | undefined =>
+    records.find(
+      (record) =>
+        record.transition === registration.expiryTransition &&
+        stringField(record.payload, "deadline") === registration.name,
+    );
+
+  for (const registration of registrations) {
+    const deadline: InspectedDeadline = {
+      name: registration.name,
+      status: "open",
+      dueAt: registration.dueAt,
+      awaiting: registration.awaiting,
+      expiryTransition: registration.expiryTransition,
+      seat: registration.seat,
+    };
+    const matchSession = registration.matchPayload
+      ? stringField(registration.matchPayload, "session")
+      : undefined;
+    if (matchSession) deadline.session = matchSession;
+    const expiry = expiryRecordOf(registration);
+    if (expiry) {
+      deadline.status = "missed";
+      deadline.resolvedAt = expiry.at;
+      deadline.session ??= stringField(expiry.payload, "session");
+    } else {
+      const satisfying = records.find(
+        (record) =>
+          record.transition === registration.awaiting &&
+          record.version > registration.registeredAtVersion &&
+          payloadMatches(record.payload, registration.matchPayload),
+      );
+      if (satisfying) {
+        deadline.status = "satisfied";
+        deadline.resolvedAt = satisfying.at;
+      } else if (registration.status === "satisfied") {
+        deadline.status = "satisfied";
+      } else if (registration.status === "expired") {
+        deadline.status = "missed";
+      }
+    }
+    deadlines.push(deadline);
+    byName.set(deadline.name, deadline);
+  }
+
+  // An expiry the registry does not know (a log carried without
+  // its sidecar, or a registry lost): the record alone still
+  // proves the deadline was missed, under its own name.
+  for (const record of records) {
+    const name = stringField(record.payload, "deadline");
+    if (!name || byName.has(name)) continue;
+    if (record.transition === "deposit" || record.transition === "verified") continue;
+    if (record.transition === "verificationFailed") continue;
+    const deadline: InspectedDeadline = {
+      name,
+      status: "missed",
+      expiryTransition: record.transition,
+      seat: record.seat,
+      resolvedAt: record.at,
+      session: stringField(record.payload, "session"),
+    };
+    deadlines.push(deadline);
+    byName.set(name, deadline);
+  }
+
+  for (const deadline of deadlines) {
+    if (deadline.session) sessionOf(deadline.session).deadlines.push(deadline);
+  }
+
+  return {
+    logPath,
+    entries: records.length,
+    records,
+    sessions: [...sessions.values()],
+    deadlines,
+  };
+}
+
+// Read a log and its registry from disk and fold them.
+export function inspectLog(logPath: string): Inspection {
+  const records = new Log(logPath).readAll();
+  return foldLog(logPath, records, readDeadlineRegistry(logPath));
+}
+
+function esc(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function subjectOf(record: LogRecord): string {
+  const session = stringField(record.payload, "session");
+  if (session) return session;
+  const deadline = stringField(record.payload, "deadline");
+  if (deadline) return `deadline: ${deadline}`;
+  return "";
+}
+
+// Render the folded state as one self-contained page: no external
+// assets, no scripts, three views in order (timeline, waves,
+// deadlines), the log path and the entry count at the head. The
+// design is the state, stated plainly; a gap (a session that
+// never deposited, a deadline missed) stands at the same size as
+// a success, because the gap is what the page is for.
+export function renderInspectHtml(inspection: Inspection): string {
+  const timeline = [...inspection.records]
+    .reverse()
+    .map((record) => {
+      const head = stringField(record.payload, "head");
+      return [
+        `<tr><td>${record.seq}</td><td>${esc(record.at)}</td><td>${esc(record.seat)}</td>`,
+        `<td>${esc(record.transition)}</td><td>${esc(subjectOf(record))}</td>`,
+        `<td>${head ? esc(head) : ""}</td></tr>`,
+      ].join("");
+    })
+    .join("\n");
+
+  const waves =
+    inspection.sessions.length === 0
+      ? `<p class="empty">The log names no sessions.</p>`
+      : inspection.sessions
+          .map((card) => {
+            const lines: string[] = [`<h3>${esc(card.session)}</h3>`];
+            if (card.deposit) {
+              lines.push(
+                `<p>deposit: seq ${card.deposit.seq}, ${esc(card.deposit.at)}, seat ${esc(card.deposit.seat)}</p>`,
+              );
+              if (card.deposit.head) lines.push(`<p>head: ${esc(card.deposit.head)}</p>`);
+              if (card.deposit.report) lines.push(`<p>report: ${esc(card.deposit.report)}</p>`);
+            } else {
+              lines.push(`<p>deposit: none recorded</p>`);
+            }
+            if (card.verdict === "verified") {
+              lines.push(`<p>verdict: verified, ${esc(card.verdictAt ?? "")}</p>`);
+            } else if (card.verdict === "failed") {
+              lines.push(`<p>verdict: verification failed, ${esc(card.verdictAt ?? "")}</p>`);
+              if (card.verificationError) {
+                lines.push(`<p>error: ${esc(card.verificationError)}</p>`);
+              }
+            } else if (card.verdict === "pending") {
+              lines.push(`<p>verdict: pending, no verdict recorded</p>`);
+            } else {
+              lines.push(`<p>verdict: none, the deposit never came</p>`);
+            }
+            for (const deadline of card.deadlines) {
+              lines.push(`<p>deadline ${esc(deadline.name)}: ${deadline.status}</p>`);
+            }
+            return `<section class="card">\n${lines.join("\n")}\n</section>`;
+          })
+          .join("\n");
+
+  const deadlinesView =
+    inspection.deadlines.length === 0
+      ? `<p class="empty">This log records no deadlines: no registrations stand beside it and no expiry transition appears in it.</p>`
+      : [
+          `<table>`,
+          `<tr><th>deadline</th><th>due</th><th>awaiting</th><th>status</th><th>resolved</th></tr>`,
+          ...inspection.deadlines.map(
+            (deadline) =>
+              `<tr><td>${esc(deadline.name)}</td><td>${esc(deadline.dueAt ?? "")}</td>` +
+              `<td>${esc(deadline.awaiting ?? "")}</td><td>${deadline.status}</td>` +
+              `<td>${esc(deadline.resolvedAt ?? "")}</td></tr>`,
+          ),
+          `</table>`,
+        ].join("\n");
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>acta inspect: ${esc(inspection.logPath)}</title>
+<style>
+  body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+         margin: 2rem auto; max-width: 64rem; padding: 0 1rem; color: #1a1a1a;
+         background: #fdfdfc; line-height: 1.45; }
+  h1 { font-size: 1.25rem; font-weight: 600; }
+  h2 { font-size: 1.05rem; font-weight: 600; margin-top: 2.5rem;
+       border-bottom: 1px solid #d8d8d2; padding-bottom: 0.3rem; }
+  h3 { font-size: 0.95rem; font-weight: 600; margin: 0 0 0.4rem; }
+  p { margin: 0.2rem 0; }
+  .meta { color: #555; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.85rem; }
+  th, td { text-align: left; padding: 0.3rem 0.5rem; border-bottom: 1px solid #e4e4de;
+           vertical-align: top; word-break: break-all; }
+  th { font-weight: 600; color: #444; }
+  .card { border: 1px solid #d8d8d2; padding: 0.8rem 1rem; margin: 0.8rem 0;
+          font-size: 0.9rem; }
+  .empty { color: #555; }
+</style>
+</head>
+<body>
+<h1>acta inspect</h1>
+<p class="meta">log: ${esc(inspection.logPath)}</p>
+<p class="meta">entries: ${inspection.entries}</p>
+<p class="meta">sessions: ${inspection.sessions.length}; deadlines: ${inspection.deadlines.length}</p>
+
+<h2>Timeline</h2>
+<table>
+<tr><th>seq</th><th>at</th><th>seat</th><th>transition</th><th>subject</th><th>head</th></tr>
+${timeline}
+</table>
+
+<h2>Waves</h2>
+${waves}
+
+<h2>Deadlines</h2>
+${deadlinesView}
+</body>
+</html>
+`;
+}
