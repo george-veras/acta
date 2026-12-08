@@ -1,6 +1,11 @@
 #!/usr/bin/env node
-// acta inspect: current version, slices, registered transitions and
-// seats, and the last N log records.
+// acta inspect: two readings of a log. With --config and --log,
+// the state summary: current version, slices, registered
+// transitions and seats, and the last N log records. With one
+// positional log path and no config (the Corpus inspector), a
+// fold of the log alone into the sessions and deadlines it
+// proves, rendered as one self-contained HTML page (or, with
+// --json, as JSON), to stdout or to the --out file.
 // acta replay: fold the log and print the state at any version.
 // acta serve: run the MCP server over stdio, serving one seat.
 // acta call: the one-shot client. Spawn the server for one seat,
@@ -13,6 +18,7 @@
 // expiry transition of every open, due, unsatisfied deadline.
 //
 // Usage:
+//   acta inspect <log.jsonl> [--json] [--out <page.html>]
 //   acta inspect --config <config.ts> --log <log.jsonl> [--tail 10]
 //   acta replay  --config <config.ts> --log <log.jsonl> [--to <version>]
 //   acta serve   --config <config.ts> --log <log.jsonl> --seat <seat>
@@ -26,11 +32,13 @@
 
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { existsSync, writeFileSync } from "node:fs";
 import type { ActaConfig } from "./config.ts";
 import { Acta } from "./store.ts";
 import { Log } from "./log.ts";
 import { startMcpServer } from "./mcp.ts";
 import { ActaClient, awaitTransition } from "./client.ts";
+import { inspectLog, renderInspectHtml } from "./inspect.ts";
 
 function arg(flag: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -47,11 +55,40 @@ async function loadConfig(path: string): Promise<ActaConfig> {
 }
 
 const command = process.argv[2];
+
+// The Corpus inspector's form of inspect: one positional log
+// path, no config. It is handled before the config gate below
+// because the fold reads the log alone; the config form of
+// inspect (and every other command) still requires --config and
+// --log exactly as before.
+if (command === "inspect" && process.argv[3] && !process.argv[3].startsWith("--")) {
+  const target = process.argv[3];
+  if (!existsSync(target)) {
+    console.error(`acta inspect: no log at ${target}`);
+    process.exit(2);
+  }
+  const inspection = inspectLog(target);
+  if (process.argv.includes("--json")) {
+    const { records: _records, ...folded } = inspection;
+    console.log(JSON.stringify(folded, null, 2));
+  } else {
+    const page = renderInspectHtml(inspection);
+    const out = arg("--out");
+    if (out) {
+      writeFileSync(out, page, "utf8");
+      console.log(`wrote ${out}`);
+    } else {
+      console.log(page);
+    }
+  }
+  process.exit(0);
+}
+
 const configPath = arg("--config");
 const logPath = arg("--log");
 if (!command || !configPath || !logPath) {
   console.error(
-    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...]",
+    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...]; or acta inspect <log.jsonl> [--json] [--out <page.html>]",
   );
   process.exit(2);
 }
