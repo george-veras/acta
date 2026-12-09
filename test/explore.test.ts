@@ -114,3 +114,53 @@ test("the rendered page embeds the records and carries its fold", () => {
   assert.ok(page.includes("foldAt"));
   assert.ok(!page.includes("http://") && !page.includes("https://"));
 });
+
+test("subjectOfPayload reads front, after session and deadline", () => {
+  assert.equal(subjectOfPayload({ front: "item21-templates-email" }), "item21-templates-email");
+  assert.equal(subjectOfPayload({ session: "alpha", front: "other" }), "alpha");
+  assert.equal(subjectOfPayload({ deadline: "d1", front: "other" }), "d1");
+});
+
+test("a landing accumulates under its front in the landings slice", () => {
+  const log: LogRecord[] = [
+    record(
+      1,
+      "landed",
+      "coordinator",
+      { front: "item21-templates-email", pr: "350", merge: "7f1c3dd" },
+      "landings",
+    ),
+  ];
+  const points = foldExplorer(log);
+  const landings = points[1].slices.landings;
+  assert.equal(landings.entries, 1);
+  assert.equal(landings.lastSeat, "coordinator");
+  assert.equal(landings.lastTransition, "landed");
+  const subject = landings.subjects["item21-templates-email"];
+  assert.ok(subject, "the landing stands under its front, not in the loose bucket");
+  assert.equal(subject.fields.pr, "350");
+  assert.equal(subject.fields.merge, "7f1c3dd");
+  assert.equal(subject.seat, "coordinator");
+  assert.equal(subject.transition, "landed");
+  assert.deepEqual(landings.loose, {});
+  const tree = publicTree(points[1]);
+  const slices = tree.slices as Record<string, { subjects: Record<string, Record<string, unknown>> }>;
+  assert.equal(slices.landings.subjects["item21-templates-email"].merge, "7f1c3dd");
+});
+
+test("the rendered page's inline fold knows the front field too", () => {
+  const page = renderExploreHtml("/tmp/operation.jsonl", [
+    record(
+      1,
+      "landed",
+      "coordinator",
+      { front: "item21-templates-email", pr: "350", merge: "7f1c3dd" },
+      "landings",
+    ),
+  ]);
+  // The page folds in the browser: its inline subjectOf must
+  // carry the same front rule as the TypeScript fold, or the
+  // two folds would part on a landing record.
+  assert.ok(page.includes('typeof record.front === "string"'));
+  assert.ok(page.includes("item21-templates-email"));
+});

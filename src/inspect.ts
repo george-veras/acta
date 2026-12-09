@@ -18,6 +18,15 @@ import { Log, type LogRecord } from "./log.ts";
 // satisfied or expired is reported so; the registry contributes
 // the registrations (name, due time, awaited transition), which
 // are the embedder's act and never enter the log as records.
+//
+// A landing record (the `landed` transition, seat `coordinator`)
+// is a second kind of fact the fold keeps: the coordinator landed
+// the front by hand, so no session deposited and no verdict will
+// ever come. The landing stands on the front's card beside the
+// deposit state, never in place of it: a front that landed by
+// hand still reads not-deposited in the deposit column, which is
+// the truth, and carries the landing, with its merge commit,
+// next to it.
 
 export interface InspectedDeposit {
   seq: number;
@@ -25,6 +34,15 @@ export interface InspectedDeposit {
   seat: string;
   report?: string;
   head?: string;
+}
+
+export interface InspectedLanding {
+  seq: number;
+  at: string;
+  seat: string;
+  pr: string;
+  merge: string;
+  detail?: string;
 }
 
 export type InspectedVerdict = "verified" | "failed" | "pending" | "not-deposited";
@@ -36,6 +54,7 @@ export interface InspectedSession {
   verdictAt?: string;
   verdictSeat?: string;
   verificationError?: string;
+  landing: InspectedLanding | null;
   deadlines: InspectedDeadline[];
 }
 
@@ -128,7 +147,13 @@ export function foldLog(
   const sessionOf = (name: string): InspectedSession => {
     let found = sessions.get(name);
     if (!found) {
-      found = { session: name, deposit: null, verdict: "not-deposited", deadlines: [] };
+      found = {
+        session: name,
+        deposit: null,
+        verdict: "not-deposited",
+        landing: null,
+        deadlines: [],
+      };
       sessions.set(name, found);
     }
     return found;
@@ -162,6 +187,27 @@ export function foldLog(
         card.verdictAt = record.at;
         card.verdictSeat = record.seat;
         card.verificationError = stringField(record.payload, "error");
+      }
+    } else if (record.transition === "landed") {
+      // A landing names its front, not a session: the front may
+      // have no deposit and no deadline, and still earns its
+      // card, with the landing standing beside the empty deposit
+      // state. The config's guard refuses a second landing for
+      // the same front; the fold keeps the first it reads, as it
+      // does for deposits.
+      const front = stringField(record.payload, "front");
+      if (front) {
+        const card = sessionOf(front);
+        if (!card.landing) {
+          card.landing = {
+            seq: record.seq,
+            at: record.at,
+            seat: record.seat,
+            pr: stringField(record.payload, "pr") ?? "",
+            merge: stringField(record.payload, "merge") ?? "",
+            detail: stringField(record.payload, "detail"),
+          };
+        }
       }
     }
   }
@@ -263,6 +309,8 @@ function esc(value: string): string {
 function subjectOf(record: LogRecord): string {
   const session = stringField(record.payload, "session");
   if (session) return session;
+  const front = stringField(record.payload, "front");
+  if (front) return front;
   const deadline = stringField(record.payload, "deadline");
   if (deadline) return `deadline: ${deadline}`;
   return "";
@@ -313,6 +361,11 @@ export function renderInspectHtml(inspection: Inspection): string {
               lines.push(`<p>verdict: pending, no verdict recorded</p>`);
             } else {
               lines.push(`<p>verdict: none, the deposit never came</p>`);
+            }
+            if (card.landing) {
+              lines.push(
+                `<p>landing: merged as PR ${esc(card.landing.pr)}, merge commit ${esc(card.landing.merge)}, recorded ${esc(card.landing.at)}, seat ${esc(card.landing.seat)}</p>`,
+              );
             }
             for (const deadline of card.deadlines) {
               lines.push(`<p>deadline ${esc(deadline.name)}: ${deadline.status}</p>`);

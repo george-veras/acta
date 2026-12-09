@@ -241,3 +241,92 @@ test("cli: the config form of inspect is unchanged", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function landed(seq: number, front: string, pr = "350", merge = "7f1c3dd"): LogRecord {
+  return record(seq, "landed", "coordinator", { front, pr, merge }, "landings");
+}
+
+test("fold: a landing for a front that never deposited stands beside an empty deposit state", () => {
+  const folded = foldLog("log.jsonl", [landed(1, "item21-templates-email")]);
+  assert.equal(folded.sessions.length, 1);
+  const card = folded.sessions[0];
+  assert.equal(card.session, "item21-templates-email");
+  assert.equal(card.deposit, null);
+  assert.equal(card.verdict, "not-deposited");
+  assert.equal(card.landing?.seq, 1);
+  assert.equal(card.landing?.seat, "coordinator");
+  assert.equal(card.landing?.pr, "350");
+  assert.equal(card.landing?.merge, "7f1c3dd");
+  assert.equal(card.landing?.at, "2026-12-07T10:01:00.000Z");
+});
+
+test("fold: a deposited and verified session with a landing shows both facts", () => {
+  const folded = foldLog("log.jsonl", [
+    deposit(1, "alpha"),
+    record(2, "verified", "verifier", { session: "alpha" }),
+    landed(3, "alpha", "351", "49f90b8"),
+  ]);
+  const alpha = folded.sessions[0];
+  assert.equal(alpha.verdict, "verified");
+  assert.equal(alpha.deposit?.head, "abc123");
+  assert.equal(alpha.landing?.pr, "351");
+  assert.equal(alpha.landing?.merge, "49f90b8");
+});
+
+test("html: the landing line renders beside the verdict, never in place of it", () => {
+  const byHand = renderInspectHtml(foldLog("log.jsonl", [landed(1, "item21-templates-email")]));
+  assert.match(byHand, /verdict: none, the deposit never came/);
+  assert.match(
+    byHand,
+    /landing: merged as PR 350, merge commit 7f1c3dd, recorded 2026-12-07T10:01:00\.000Z, seat coordinator/,
+  );
+  const both = renderInspectHtml(
+    foldLog("log.jsonl", [
+      deposit(1, "alpha"),
+      record(2, "verified", "verifier", { session: "alpha" }),
+      landed(3, "alpha", "351", "49f90b8"),
+    ]),
+  );
+  assert.match(both, /verdict: verified/);
+  assert.match(both, /landing: merged as PR 351, merge commit 49f90b8/);
+  // Timeline: the landing row names its front as its subject.
+  assert.match(both, /landed<\/td><td>alpha<\/td>/);
+});
+
+test("cli: the JSON form carries the landing inside the card", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-inspect-landing-"));
+  const logPath = join(dir, "log.jsonl");
+  try {
+    writeFileSync(
+      logPath,
+      [
+        deposit(1, "alpha"),
+        record(2, "verified", "verifier", { session: "alpha" }),
+        landed(3, "alpha", "351", "49f90b8"),
+        landed(4, "item21-templates-email"),
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const json = JSON.parse(await runCli(["inspect", logPath, "--json"])) as {
+      entries: number;
+      sessions: {
+        session: string;
+        verdict: string;
+        landing: { pr: string; merge: string; seat: string } | null;
+      }[];
+    };
+    assert.equal(json.entries, 4);
+    const alpha = json.sessions.find((s) => s.session === "alpha");
+    assert.equal(alpha?.verdict, "verified");
+    assert.equal(alpha?.landing?.merge, "49f90b8");
+    const item21 = json.sessions.find((s) => s.session === "item21-templates-email");
+    assert.equal(item21?.verdict, "not-deposited");
+    assert.equal(item21?.landing?.pr, "350");
+    assert.equal(item21?.landing?.merge, "7f1c3dd");
+    assert.equal(item21?.landing?.seat, "coordinator");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
