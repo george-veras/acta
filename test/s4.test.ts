@@ -181,3 +181,67 @@ test("an open deadline registered before a restart expires after it", async () =
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a resolved deadline name can be registered again, satisfied or expired", async () => {
+  const c = clock("2026-12-05T00:00:00Z");
+  const acta = new Acta(config, { now: c.now });
+  const decl = {
+    name: "alpha-deposit",
+    awaiting: "deposit",
+    matchPayload: { front: "alpha" },
+    expiryTransition: "depositMissed",
+    seat: "coordinator",
+  };
+
+  assert.ok(acta.registerDeadline({ ...decl, dueAt: "2026-12-05T01:00:00Z" }).ok);
+  await acta.propose("builder", "deposit", { front: "alpha" }, { token: "builder-token" });
+  assert.equal(acta.deadlineStatus("alpha-deposit"), "satisfied");
+
+  // The satisfied record releases the name: the relaunch registers
+  // its own live deadline under the same name.
+  const again = acta.registerDeadline({ ...decl, dueAt: "2026-12-05T03:00:00Z" });
+  assert.ok(again.ok);
+  assert.equal(acta.deadlineStatus("alpha-deposit"), "open");
+
+  // The earlier deposit does not leak into the new registration:
+  // this deadline expires on its own when no new deposit comes.
+  c.advanceMs(4 * HOUR);
+  const outcomes = await acta.checkDeadlines();
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].name, "alpha-deposit");
+  assert.equal(acta.deadlineStatus("alpha-deposit"), "expired");
+
+  // An expired record releases the name too, and the third
+  // registration can still be satisfied by a fresh deposit.
+  const third = acta.registerDeadline({ ...decl, dueAt: "2026-12-05T09:00:00Z" });
+  assert.ok(third.ok);
+  assert.equal(acta.deadlineStatus("alpha-deposit"), "open");
+  await acta.propose("builder", "deposit", { front: "alpha" }, { token: "builder-token" });
+  assert.equal(acta.deadlineStatus("alpha-deposit"), "satisfied");
+});
+
+test("an open deadline name still refuses re-registration", async () => {
+  const c = clock("2026-12-05T00:00:00Z");
+  const acta = new Acta(config, { now: c.now });
+  const decl = {
+    name: "beta-deposit",
+    dueAt: "2026-12-05T01:00:00Z",
+    awaiting: "deposit",
+    expiryTransition: "depositMissed",
+    seat: "coordinator",
+  };
+  assert.ok(acta.registerDeadline(decl).ok);
+
+  const refused = acta.registerDeadline({ ...decl, dueAt: "2026-12-05T05:00:00Z" });
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.match(refused.reason, /already registered and still open/);
+
+  // The refusal leaves the original registration untouched: it is
+  // the original due time that fires, not the refused one.
+  assert.equal(acta.deadlineStatus("beta-deposit"), "open");
+  c.advanceMs(2 * HOUR);
+  const outcomes = await acta.checkDeadlines();
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].name, "beta-deposit");
+  assert.equal(acta.deadlineStatus("beta-deposit"), "expired");
+});

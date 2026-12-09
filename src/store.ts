@@ -391,9 +391,14 @@ export class Acta {
   }
 
   // Register a deadline against the current version. Refusals come
-  // back as data, like proposal refusals: a duplicate name, an
-  // undeclared transition, a seat the expiry transition does not
-  // allow, or a due time that does not parse.
+  // back as data, like proposal refusals: a name still held by an
+  // open deadline, an undeclared transition, a seat the expiry
+  // transition does not allow, or a due time that does not parse.
+  // A name whose previous deadline already resolved (satisfied or
+  // expired) is free again: re-registering it replaces the resolved
+  // record with the new declaration, so a relaunched front gets a
+  // live deadline of its own instead of running unguarded behind a
+  // name the book refuses forever.
   registerDeadline(decl: DeadlineDecl): { ok: boolean; reason?: string } {
     try {
       return this.withLock(() => this.registerDeadlineLocked(decl));
@@ -407,9 +412,13 @@ export class Acta {
     // The duplicate-name check reads the merged book, so a name
     // another process registered is refused here too, not silently
     // overwritten by this instance's stale snapshot at persist time.
+    // Only an OPEN entry holds its name: a resolved entry
+    // (satisfied or expired) releases it, and the set below
+    // replaces that record with the new declaration.
     this.refreshDeadlinesFromDisk();
-    if (this.dlBook.has(decl.name)) {
-      return { ok: false, reason: `deadline "${decl.name}" is already registered` };
+    const existing = this.dlBook.get(decl.name);
+    if (existing && existing.status === "open") {
+      return { ok: false, reason: `deadline "${decl.name}" is already registered and still open` };
     }
     if (!(decl.awaiting in this.config.transitions)) {
       return { ok: false, reason: `unknown transition "${decl.awaiting}"` };
