@@ -9,6 +9,7 @@ import {
   publicTree,
   renderExploreHtml,
   subjectOfPayload,
+  surfaceStampOfPage,
 } from "../src/explore.ts";
 
 // The store explorer: a prefix fold of a log alone. The
@@ -283,4 +284,31 @@ test("the page's entry lines carry the actor beside the seat, in both forms", ()
     assert.ok(page.includes('class="actor"'), `actor span missing (live=${live})`);
     assert.ok(page.includes("#entries .actor"), `actor style missing (live=${live})`);
   }
+});
+
+test("the surface stamp rides every page and moves with the code only, never with the data", () => {
+  const stampOf = (page: string): string => {
+    const match = /name="acta-surface" content="([0-9a-f]+)"/.exec(page);
+    assert.ok(match, "the page carries no acta-surface stamp");
+    return match[1];
+  };
+  const small = renderExploreHtml("/tmp/a.jsonl", WORK_LOG);
+  const bigger = renderExploreHtml("/tmp/other.jsonl", [...WORK_LOG, ...WORK_LOG]);
+  assert.equal(stampOf(small), stampOf(bigger));
+  const liveSmall = renderExploreHtml("/tmp/a.jsonl", WORK_LOG, { live: true });
+  const liveBigger = renderExploreHtml("/tmp/other.jsonl", [...WORK_LOG, ...WORK_LOG], { live: true });
+  assert.equal(stampOf(liveSmall), stampOf(liveBigger));
+  assert.notEqual(stampOf(liveSmall), stampOf(small));
+  assert.notEqual(
+    surfaceStampOfPage("<script>let a = 1;</script>", "DATA", "LOG", 1),
+    surfaceStampOfPage("<script>let a = 2;</script>", "DATA", "LOG", 1),
+  );
+});
+
+test("the live page reloads itself when its code is stale, restoring the reader's point", () => {
+  const page = renderExploreHtml("/tmp/operation.jsonl", WORK_LOG, { live: true });
+  assert.ok(page.includes("surfacePending"), "the poller carries no surface watch");
+  assert.ok(page.includes('meta[name="acta-surface"]'), "the poller never reads the stamp");
+  assert.ok(page.includes('"point-" + selected'), "the reload does not preserve the point");
+  assert.ok(page.includes("#point-"), "the point is never restored after the reload");
 });

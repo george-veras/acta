@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Log, type LogRecord } from "./log.ts";
 
 // The Corpus store explorer: the Redux DevTools reading of an
@@ -320,6 +321,7 @@ buildEntries();`,
 // accepted new fold clears and re-seeds them.
 const POLL_MS = 3000;
 const FOLLOW_TOP_PX = 4;
+let surfacePending = false;
 const liveLineEl = document.getElementById("live-line");
 function selectedButton() {
   return [...entriesEl.children].find(
@@ -340,7 +342,20 @@ async function pollLive() {
   }
   if (liveLineEl) {
     liveLineEl.textContent =
-      "live: polling every 3s, last refreshed " + new Date().toISOString();
+      "live: polling every 3s, last refreshed " + new Date().toISOString()
+      + (surfacePending
+        ? " · a newer page is available and refreshes when you return to the top"
+        : "");
+  }
+  const freshSurface = doc.querySelector('meta[name="acta-surface"]')?.content;
+  const ownSurface = document.querySelector('meta[name="acta-surface"]')?.content;
+  if (freshSurface && ownSurface && freshSurface !== ownSurface) {
+    surfacePending = true;
+  }
+  if (surfacePending && entriesEl.scrollTop <= FOLLOW_TOP_PX) {
+    location.hash = "point-" + selected;
+    location.reload();
+    return;
   }
   const lastVersion = records.length ? records[records.length - 1].version : 0;
   const freshVersion = fresh.length ? fresh[fresh.length - 1].version : 0;
@@ -375,6 +390,27 @@ setInterval(pollLive, POLL_MS);
 // 32 entries, and renders the entry list, the state tree at
 // the selected point, the diff the selected entry caused, and
 // the entry's own record. Nothing leaves the page.
+// The surface stamp: a hash of the page's code with every
+// data-bearing part normalized out (the records payload, the
+// log path, the entry count, the served instant), so the stamp
+// moves only when the page's own code moves, never when the
+// log grows. The live form's poller compares the stamp of the
+// page it fetched against its own and reloads itself once when
+// they differ: code updates reach an open tab on their own,
+// while data updates keep flowing without a reload.
+export function surfaceStampOfPage(
+  html: string,
+  data: string,
+  escapedLogPath: string,
+  entries: number,
+): string {
+  let normalized = html.split(data).join("DATA");
+  normalized = normalized.split(escapedLogPath).join("LOGPATH");
+  normalized = normalized.replace(/entries: \d+\./, "entries: N.");
+  normalized = normalized.replace(/last refreshed [^<"]+/, "last refreshed STAMP");
+  return createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+}
+
 export function renderExploreHtml(
   logPath: string,
   records: LogRecord[],
@@ -385,7 +421,7 @@ export function renderExploreHtml(
     opts?.live === true
       ? liveFragments(new Date().toISOString(), data)
       : staticFragments();
-  return `<!DOCTYPE html>
+  const raw = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -634,10 +670,21 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "ArrowUp" || event.key === "ArrowLeft") select(selected - 1);
 });
 select(records.length);
+const pointMatch = /^#point-(\\d+)$/.exec(location.hash);
+if (pointMatch) {
+  const point = Number(pointMatch[1]);
+  if (point >= 1 && point <= records.length) select(point);
+  history.replaceState(null, "", location.pathname + location.search);
+}
 ${fragments.poller}</script>
 </body>
 </html>
 `;
+  const stamp = surfaceStampOfPage(raw, data, esc(logPath), records.length);
+  return raw.replace(
+    '<meta charset="utf-8">',
+    `<meta charset="utf-8">\n<meta name="acta-surface" content="${stamp}">`,
+  );
 }
 
 // Read a log from disk and render its explorer page.
