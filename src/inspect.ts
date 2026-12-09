@@ -407,6 +407,15 @@ export function inspectLog(logPath: string): Inspection {
   return foldLog(logPath, records, readDeadlineRegistry(logPath));
 }
 
+// The inspector's fold as the serve mode's state contract
+// supplies it: the folded state without the raw records, which
+// the log itself already carries for any client that wants
+// them.
+export function inspectFoldedState(logPath: string): { entries: number; state: unknown } {
+  const { records: _records, ...folded } = inspectLog(logPath);
+  return { entries: folded.entries, state: folded };
+}
+
 function esc(value: string): string {
   return value
     .replaceAll("&", "&amp;")

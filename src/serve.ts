@@ -1,5 +1,5 @@
-import { createServer, type Server } from "node:http";
-import { existsSync } from "node:fs";
+import { createServer, type Server, type ServerResponse } from "node:http";
+import { existsSync, watch, type FSWatcher } from "node:fs";
 
 // The live reading surface: a small HTTP server over one log,
 // node:http only, bound to localhost. It holds no state of its
@@ -15,6 +15,19 @@ import { existsSync } from "node:fs";
 // does not: the instant it was served and the entries it read,
 // so a reader can tell a live answer from a saved file.
 //
+// The state contract: when the caller also supplies a state
+// folder, the server answers two more routes over the same
+// fold. GET /state.json returns the folded state as JSON, in
+// an envelope naming the log, the entry count and the serving
+// instant; GET /events is a server-sent events stream that
+// sends that envelope on connect and again whenever the log
+// file changes and the fold's entry count moves, so a client
+// is pushed the new state instead of polling for it. The fold
+// has one home, here on the server; every client of the
+// contract (a page, a dashboard, a tool) renders the same
+// state and folds nothing itself. Without a state folder the
+// two routes are 404, like any other path.
+//
 // A log missing at request time is a 500 with a plain message,
 // never a crash: the server stays up, and the next request
 // after the log returns answers normally. Any other path is
@@ -27,16 +40,115 @@ export interface RenderedPage {
 
 export type LogRenderer = (logPath: string) => RenderedPage;
 
-export function serveLog(logPath: string, render: LogRenderer, port: number): Server {
+export interface FoldedState {
+  entries: number;
+  state: unknown;
+}
+
+export type LogStateFolder = (logPath: string) => FoldedState;
+
+function plain(response: ServerResponse, status: number, body: string): void {
+  response.writeHead(status, { "content-type": "text/plain; charset=utf-8" });
+  response.end(body);
+}
+
+export function serveLog(
+  logPath: string,
+  render: LogRenderer,
+  port: number,
+  foldState?: LogStateFolder,
+): Server {
+  const foldEnvelope = (): { entries: number; body: string } => {
+    const folded = foldState!(logPath);
+    return {
+      entries: folded.entries,
+      body: JSON.stringify({
+        logPath,
+        entries: folded.entries,
+        servedAt: new Date().toISOString(),
+        state: folded.state,
+      }),
+    };
+  };
+
+  const eventClients = new Set<ServerResponse>();
+  const lastSentEntries = new Map<ServerResponse, number>();
+  let watcher: FSWatcher | null = null;
+  let debounce: NodeJS.Timeout | null = null;
+
+  const pushToClients = (): void => {
+    let folded: { entries: number; body: string };
+    try {
+      folded = foldEnvelope();
+    } catch {
+      return;
+    }
+    for (const client of eventClients) {
+      if (lastSentEntries.get(client) === folded.entries) continue;
+      lastSentEntries.set(client, folded.entries);
+      client.write(`data: ${folded.body}\n\n`);
+    }
+  };
+
+  const ensureWatcher = (): void => {
+    if (watcher) return;
+    watcher = watch(logPath, () => {
+      if (debounce) clearTimeout(debounce);
+      debounce = setTimeout(pushToClients, 100);
+    });
+    watcher.on("error", () => {});
+  };
+
+  const dropClient = (response: ServerResponse): void => {
+    eventClients.delete(response);
+    lastSentEntries.delete(response);
+    if (eventClients.size === 0 && watcher) {
+      watcher.close();
+      watcher = null;
+    }
+  };
+
   const server = createServer((request, response) => {
+    if (request.url === "/state.json" || request.url === "/events") {
+      if (!foldState) {
+        plain(response, 404, "not found\n");
+        return;
+      }
+      if (!existsSync(logPath)) {
+        plain(response, 500, `acta serve: no log at ${logPath}\n`);
+        return;
+      }
+      let folded: { entries: number; body: string };
+      try {
+        folded = foldEnvelope();
+      } catch (caught) {
+        const message = caught instanceof Error ? caught.message : String(caught);
+        plain(response, 500, `acta serve: the fold failed: ${message}\n`);
+        return;
+      }
+      if (request.url === "/state.json") {
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        response.end(folded.body + "\n");
+        return;
+      }
+      response.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      });
+      response.write(`data: ${folded.body}\n\n`);
+      eventClients.add(response);
+      lastSentEntries.set(response, folded.entries);
+      ensureWatcher();
+      request.on("close", () => dropClient(response));
+      return;
+    }
     if (request.url !== "/") {
-      response.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
-      response.end("not found\n");
+      plain(response, 404, "not found\n");
       return;
     }
     if (!existsSync(logPath)) {
-      response.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
-      response.end(`acta serve: no log at ${logPath}\n`);
+      plain(response, 500, `acta serve: no log at ${logPath}\n`);
       return;
     }
     let page: RenderedPage;
@@ -44,8 +156,7 @@ export function serveLog(logPath: string, render: LogRenderer, port: number): Se
       page = render(logPath);
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : String(caught);
-      response.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
-      response.end(`acta serve: the fold failed: ${message}\n`);
+      plain(response, 500, `acta serve: the fold failed: ${message}\n`);
       return;
     }
     const servedLine =

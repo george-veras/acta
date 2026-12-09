@@ -45,8 +45,8 @@ import { Acta } from "./store.ts";
 import { Log } from "./log.ts";
 import { startMcpServer } from "./mcp.ts";
 import { ActaClient, awaitTransition } from "./client.ts";
-import { inspectLog, renderInspectHtml } from "./inspect.ts";
-import { exploreLog, exploreLogLive } from "./explore.ts";
+import { inspectFoldedState, inspectLog, renderInspectHtml } from "./inspect.ts";
+import { exploreFoldedState, exploreLog, exploreLogLive } from "./explore.ts";
 import { serveLog } from "./serve.ts";
 
 function arg(flag: string): string | undefined {
@@ -85,6 +85,7 @@ if (command === "inspect" && process.argv[3] && !process.argv[3].startsWith("--"
         return { html: renderInspectHtml(folded), entries: folded.entries };
       },
       port,
+      inspectFoldedState,
     );
     console.log(`acta inspect serving ${target} at http://127.0.0.1:${port}/`);
     // The server holds the process open from here; park the
@@ -128,6 +129,7 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
         return { html: exploreLogLive(logPath), entries: records.length };
       },
       port,
+      exploreFoldedState,
     );
     console.log(`acta explore serving ${target} at http://127.0.0.1:${port}/`);
     // The server holds the process open from here; park the

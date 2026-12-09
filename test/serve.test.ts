@@ -236,3 +236,112 @@ test("a log missing at request time answers 500 and the server stays up", async 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the state contract: /state.json serves the fold in an envelope, fresh on every request", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(
+    logPath,
+    lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })),
+    "utf8",
+  );
+  const server = serveLog(
+    logPath,
+    (path) => {
+      const folded = inspectLog(path);
+      return { html: renderInspectHtml(folded), entries: folded.entries };
+    },
+    0,
+    (path) => {
+      const folded = inspectLog(path);
+      const { records: _records, ...state } = folded;
+      return { entries: folded.entries, state };
+    },
+  );
+  try {
+    const base = await baseUrl(server);
+    const first = await (await fetch(`${base}/state.json`)).json();
+    assert.equal(first.logPath, logPath);
+    assert.equal(first.entries, 1);
+    assert.equal(typeof first.servedAt, "string");
+    assert.equal(first.state.sessions[0].session, "alpha");
+    appendFileSync(logPath, lineOf(record(2, "verified", "verifier", { session: "alpha" })), "utf8");
+    const second = await (await fetch(`${base}/state.json`)).json();
+    assert.equal(second.entries, 2);
+    assert.equal(second.state.sessions[0].verdict, "verified");
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("without a state folder the contract routes are 404, like any other path", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha" })), "utf8");
+  const server = serveLog(
+    logPath,
+    (path) => {
+      const folded = inspectLog(path);
+      return { html: renderInspectHtml(folded), entries: folded.entries };
+    },
+    0,
+  );
+  try {
+    const base = await baseUrl(server);
+    assert.equal((await fetch(`${base}/state.json`)).status, 404);
+    assert.equal((await fetch(`${base}/events`)).status, 404);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the events stream sends the state on connect and pushes the new fold when the log grows", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(
+    logPath,
+    lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })),
+    "utf8",
+  );
+  const server = serveLog(
+    logPath,
+    (path) => {
+      const folded = inspectLog(path);
+      return { html: renderInspectHtml(folded), entries: folded.entries };
+    },
+    0,
+    (path) => {
+      const folded = inspectLog(path);
+      const { records: _records, ...state } = folded;
+      return { entries: folded.entries, state };
+    },
+  );
+  const controller = new AbortController();
+  try {
+    const base = await baseUrl(server);
+    const response = await fetch(`${base}/events`, { signal: controller.signal });
+    assert.equal(response.headers.get("content-type"), "text/event-stream");
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const readUntil = async (needle: string): Promise<void> => {
+      const deadline = Date.now() + 5000;
+      while (!buffer.includes(needle)) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${needle}; got: ${buffer}`);
+        const { value, done } = await reader.read();
+        if (done) throw new Error("the events stream closed early");
+        buffer += decoder.decode(value, { stream: true });
+      }
+    };
+    await readUntil('"entries":1');
+    appendFileSync(logPath, lineOf(record(2, "verified", "verifier", { session: "alpha" })), "utf8");
+    await readUntil('"entries":2');
+    assert.ok(buffer.includes('"verdict":"verified"'));
+  } finally {
+    controller.abort();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
