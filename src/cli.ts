@@ -6,6 +6,10 @@
 // fold of the log alone into the sessions and deadlines it
 // proves, rendered as one self-contained HTML page (or, with
 // --json, as JSON), to stdout or to the --out file.
+// With --serve, either reading surface becomes a live page: a
+// localhost HTTP server that re-reads and re-folds the log on
+// every request, so the page always shows the log as it stands
+// at that second (src/serve.ts).
 // acta replay: fold the log and print the state at any version.
 // acta serve: run the MCP server over stdio, serving one seat.
 // acta call: the one-shot client. Spawn the server for one seat,
@@ -19,7 +23,9 @@
 //
 // Usage:
 //   acta inspect <log.jsonl> [--json] [--out <page.html>]
+//   acta inspect <log.jsonl> --serve [--port N]
 //   acta explore <log.jsonl> [--out <page.html>]
+//   acta explore <log.jsonl> --serve [--port N]
 //   acta inspect --config <config.ts> --log <log.jsonl> [--tail 10]
 //   acta replay  --config <config.ts> --log <log.jsonl> [--to <version>]
 //   acta serve   --config <config.ts> --log <log.jsonl> --seat <seat>
@@ -40,7 +46,8 @@ import { Log } from "./log.ts";
 import { startMcpServer } from "./mcp.ts";
 import { ActaClient, awaitTransition } from "./client.ts";
 import { inspectLog, renderInspectHtml } from "./inspect.ts";
-import { exploreLog } from "./explore.ts";
+import { exploreLog, renderExploreHtml } from "./explore.ts";
+import { serveLog } from "./serve.ts";
 
 function arg(flag: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -69,6 +76,21 @@ if (command === "inspect" && process.argv[3] && !process.argv[3].startsWith("--"
     console.error(`acta inspect: no log at ${target}`);
     process.exit(2);
   }
+  if (process.argv.includes("--serve")) {
+    const port = Number(arg("--port") ?? "8931");
+    serveLog(
+      target,
+      (logPath) => {
+        const folded = inspectLog(logPath);
+        return { html: renderInspectHtml(folded), entries: folded.entries };
+      },
+      port,
+    );
+    console.log(`acta inspect serving ${target} at http://127.0.0.1:${port}/`);
+    // The server holds the process open from here; park the
+    // module so the config gate below never runs for this form.
+    await new Promise<never>(() => {});
+  } else {
   const inspection = inspectLog(target);
   if (process.argv.includes("--json")) {
     const { records: _records, ...folded } = inspection;
@@ -84,6 +106,7 @@ if (command === "inspect" && process.argv[3] && !process.argv[3].startsWith("--"
     }
   }
   process.exit(0);
+  }
 }
 
 // The store explorer's form: one positional log path, no
@@ -96,6 +119,21 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
     console.error(`acta explore: no log at ${target}`);
     process.exit(2);
   }
+  if (process.argv.includes("--serve")) {
+    const port = Number(arg("--port") ?? "8932");
+    serveLog(
+      target,
+      (logPath) => {
+        const records = new Log(logPath).readAll();
+        return { html: renderExploreHtml(logPath, records), entries: records.length };
+      },
+      port,
+    );
+    console.log(`acta explore serving ${target} at http://127.0.0.1:${port}/`);
+    // The server holds the process open from here; park the
+    // module so the config gate below never runs for this form.
+    await new Promise<never>(() => {});
+  } else {
   const page = exploreLog(target);
   const out = arg("--out");
   if (out) {
@@ -105,13 +143,14 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
     console.log(page);
   }
   process.exit(0);
+  }
 }
 
 const configPath = arg("--config");
 const logPath = arg("--log");
 if (!command || !configPath || !logPath) {
   console.error(
-    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...]; or acta inspect <log.jsonl> [--json] [--out <page.html>]; or acta explore <log.jsonl> [--out <page.html>]",
+    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N]]",
   );
   process.exit(2);
 }
