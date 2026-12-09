@@ -201,6 +201,149 @@ function esc(value: string): string {
     .replaceAll('"', "&quot;");
 }
 
+// The page renders in two forms from one renderer. The
+// static form is the faithful snapshot: entries in log order,
+// no machinery beyond the fold, the page a reader can save.
+// The live form is the one the serve mode answers with: the
+// same fold, but the entry list runs as a feed, newest entry
+// at the top and the older ones rolling down as new entries
+// land, and the page polls the server (which re-folds the log
+// on every request) so an open tab never goes stale. The two
+// forms differ only in the fragments below; everything else
+// in the page, the fold above all, is shared text, so the two
+// folds cannot part.
+interface ExploreFragments {
+  liveLine: string;
+  actaData: string;
+  recordsDecl: string;
+  entriesBuild: string;
+  toggleSelected: string;
+  poller: string;
+}
+
+// The static form's fragments: the page exactly as it has
+// always rendered.
+function staticFragments(): ExploreFragments {
+  return {
+    liveLine: "",
+    actaData: "",
+    recordsDecl: "const",
+    entriesBuild: `records.forEach((record, index) => {
+  const button = document.createElement("button");
+  button.type = "button";
+  const subject = subjectOf(record.payload);
+  button.innerHTML = "#" + record.seq + " " + escapeHtml(record.transition)
+    + ' <span class="seat">' + escapeHtml(record.seat) + "</span>"
+    + (subject ? " " + escapeHtml(subject) : "");
+  button.addEventListener("click", () => select(index + 1));
+  entriesEl.appendChild(button);
+});`,
+    toggleSelected: `  [...entriesEl.children].forEach((button, index) => {
+    button.classList.toggle("selected", index + 1 === selected);
+  });`,
+    poller: "",
+  };
+}
+
+// The live form's fragments: the entry list built newest
+// first, each button carrying its fold point as data (the
+// list order is no longer the record order, so the point
+// cannot be read off the DOM index), the records embedded a
+// second time in a form the poller can re-read out of a
+// fetched page, and the poller itself.
+function liveFragments(stamp: string, data: string): ExploreFragments {
+  return {
+    liveLine:
+      `<p class="meta" id="live-line">live: polling every 3s, ` +
+      `last refreshed ${stamp}</p>\n`,
+    actaData: `<script type="application/json" id="acta-data">${data}</script>\n`,
+    recordsDecl: "let",
+    entriesBuild: `function buildEntries() {
+  entriesEl.replaceChildren();
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const record = records[index];
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.point = String(index + 1);
+    const subject = subjectOf(record.payload);
+    button.innerHTML = "#" + record.seq + " " + escapeHtml(record.transition)
+      + ' <span class="seat">' + escapeHtml(record.seat) + "</span>"
+      + (subject ? " " + escapeHtml(subject) : "");
+    button.addEventListener("click", () => select(index + 1));
+    entriesEl.appendChild(button);
+  }
+}
+buildEntries();`,
+    toggleSelected: `  [...entriesEl.children].forEach((button) => {
+    button.classList.toggle("selected", Number(button.dataset.point) === selected);
+  });`,
+    poller: `
+// The live form keeps itself current: it polls the page's
+// own URL every 3 seconds. The server re-reads and re-folds
+// the log on every request, so the fetched page is the fresh
+// fold; its records ride in the acta-data element, and this
+// page re-renders only when the fold actually changed (the
+// record count or the last version moved), so an idle page
+// does no DOM work. While the reader is at the top of the
+// entries list the view follows the log: the selection moves
+// to the new latest point and the list stays pinned to the
+// top. A reader who scrolled down to study an entry is not
+// yanked: the selection point is preserved and the list is
+// re-anchored on the selected entry's button, its place on
+// screen restored after the rebuild. Returning the list to
+// the top resumes the follow on the next poll. The fold
+// snapshots are keyed to the records they folded, so an
+// accepted new fold clears and re-seeds them.
+const POLL_MS = 3000;
+const FOLLOW_TOP_PX = 4;
+const liveLineEl = document.getElementById("live-line");
+function selectedButton() {
+  return [...entriesEl.children].find(
+    (button) => Number(button.dataset.point) === selected,
+  );
+}
+async function pollLive() {
+  let fresh;
+  try {
+    const response = await fetch(window.location.href, { cache: "no-store" });
+    if (!response.ok) return;
+    const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+    const el = doc.getElementById("acta-data");
+    if (!el) return;
+    fresh = JSON.parse(el.textContent).records;
+  } catch {
+    return;
+  }
+  if (liveLineEl) {
+    liveLineEl.textContent =
+      "live: polling every 3s, last refreshed " + new Date().toISOString();
+  }
+  const lastVersion = records.length ? records[records.length - 1].version : 0;
+  const freshVersion = fresh.length ? fresh[fresh.length - 1].version : 0;
+  if (fresh.length === records.length && freshVersion === lastVersion) return;
+  const following = entriesEl.scrollTop <= FOLLOW_TOP_PX;
+  const anchor = following ? undefined : selectedButton();
+  const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
+  records = fresh;
+  snapshots.clear();
+  snapshots.set(0, emptyState());
+  buildEntries();
+  if (following) {
+    select(records.length);
+    entriesEl.scrollTop = 0;
+  } else {
+    select(selected);
+    const settled = selectedButton();
+    if (settled) {
+      entriesEl.scrollTop += settled.getBoundingClientRect().top - anchorTop;
+    }
+  }
+}
+setInterval(pollLive, POLL_MS);
+`,
+  };
+}
+
 // Render the explorer as one self-contained page. Unlike the
 // inspector's page (a static report, no scripts by design),
 // the explorer is an instrument: it carries one inline script
@@ -208,8 +351,16 @@ function esc(value: string): string {
 // 32 entries, and renders the entry list, the state tree at
 // the selected point, the diff the selected entry caused, and
 // the entry's own record. Nothing leaves the page.
-export function renderExploreHtml(logPath: string, records: LogRecord[]): string {
+export function renderExploreHtml(
+  logPath: string,
+  records: LogRecord[],
+  opts?: { live?: boolean },
+): string {
   const data = JSON.stringify({ logPath, records }).replaceAll("<", "\\u003c");
+  const fragments =
+    opts?.live === true
+      ? liveFragments(new Date().toISOString(), data)
+      : staticFragments();
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -255,7 +406,7 @@ export function renderExploreHtml(logPath: string, records: LogRecord[]): string
 <h1>acta explore</h1>
 <p class="meta">log: ${esc(logPath)}</p>
 <p class="meta">entries: ${records.length}. The state at any point is the fold of the entries up to it; pick an entry and read the tree it left behind.</p>
-<div class="layout">
+${fragments.liveLine}<div class="layout">
   <nav id="entries" aria-label="entries"></nav>
   <main>
     <div class="controls">
@@ -268,9 +419,9 @@ export function renderExploreHtml(logPath: string, records: LogRecord[]): string
     <section class="panel"><h2>The entry</h2><pre id="record"></pre></section>
   </main>
 </div>
-<script>
+${fragments.actaData}<script>
 const DATA = ${data};
-const records = DATA.records;
+${fragments.recordsDecl} records = DATA.records;
 
 function asRecord(payload) {
   return typeof payload === "object" && payload !== null ? payload : null;
@@ -396,16 +547,7 @@ function escapeHtml(text) {
 
 let selected = records.length;
 const entriesEl = document.getElementById("entries");
-records.forEach((record, index) => {
-  const button = document.createElement("button");
-  button.type = "button";
-  const subject = subjectOf(record.payload);
-  button.innerHTML = "#" + record.seq + " " + escapeHtml(record.transition)
-    + ' <span class="seat">' + escapeHtml(record.seat) + "</span>"
-    + (subject ? " " + escapeHtml(subject) : "");
-  button.addEventListener("click", () => select(index + 1));
-  entriesEl.appendChild(button);
-});
+${fragments.entriesBuild}
 function select(n) {
   selected = Math.max(0, Math.min(records.length, n));
   const state = publicTree(foldAt(selected));
@@ -432,9 +574,7 @@ function select(n) {
     document.getElementById("record").textContent =
       JSON.stringify(records[selected - 1], null, 2);
   }
-  [...entriesEl.children].forEach((button, index) => {
-    button.classList.toggle("selected", index + 1 === selected);
-  });
+${fragments.toggleSelected}
   document.getElementById("prev").disabled = selected === 0;
   document.getElementById("next").disabled = selected === records.length;
 }
@@ -445,7 +585,7 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "ArrowUp" || event.key === "ArrowLeft") select(selected - 1);
 });
 select(records.length);
-</script>
+${fragments.poller}</script>
 </body>
 </html>
 `;
@@ -455,4 +595,12 @@ select(records.length);
 export function exploreLog(logPath: string): string {
   const records = new Log(logPath).readAll();
   return renderExploreHtml(logPath, records);
+}
+
+// Read a log from disk and render its explorer page in the
+// live form: the form the serve mode answers with, newest
+// entry at the top and the page polling for the fresh fold.
+export function exploreLogLive(logPath: string): string {
+  const records = new Log(logPath).readAll();
+  return renderExploreHtml(logPath, records, { live: true });
 }
