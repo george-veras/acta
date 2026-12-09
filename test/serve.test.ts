@@ -1,0 +1,185 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AddressInfo } from "node:net";
+import { serveLog } from "../src/serve.ts";
+import { inspectLog, renderInspectHtml } from "../src/inspect.ts";
+import { renderExploreHtml } from "../src/explore.ts";
+import { Log, type LogRecord } from "../src/log.ts";
+
+// The live reading surface: the server holds no state, so a
+// fetch after the log grows must show the new entry. That
+// second fetch is the live proof the front stands on.
+
+function record(
+  seq: number,
+  transition: string,
+  seat: string,
+  payload: unknown,
+  slice = "sessions",
+): LogRecord {
+  return {
+    seq,
+    version: seq,
+    at: `2026-12-08T10:0${seq}:00.000Z`,
+    seat,
+    transition,
+    slice,
+    payload,
+    baseVersion: seq - 1,
+  };
+}
+
+function lineOf(rec: LogRecord): string {
+  return JSON.stringify(rec) + "\n";
+}
+
+async function baseUrl(server: ReturnType<typeof serveLog>): Promise<string> {
+  if (!server.listening) {
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+  }
+  const address = server.address() as AddressInfo;
+  return `http://127.0.0.1:${address.port}`;
+}
+
+test("the served inspector page folds the log fresh on every request", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(
+    logPath,
+    lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })) +
+      lineOf(record(2, "verified", "verifier", { session: "alpha" })),
+    "utf8",
+  );
+  const server = serveLog(
+    logPath,
+    (path) => {
+      const folded = inspectLog(path);
+      return { html: renderInspectHtml(folded), entries: folded.entries };
+    },
+    0,
+  );
+  try {
+    const base = await baseUrl(server);
+    const first = await fetch(`${base}/`);
+    assert.equal(first.status, 200);
+    const firstBody = await first.text();
+    assert.ok(firstBody.includes("alpha"));
+    assert.ok(firstBody.includes("served at"));
+    assert.ok(firstBody.includes("2 entries, folded fresh"));
+
+    appendFileSync(
+      logPath,
+      lineOf(record(3, "deposit", "launcher", { session: "beta", head: "bbb" })),
+      "utf8",
+    );
+    const second = await fetch(`${base}/`);
+    assert.equal(second.status, 200);
+    const secondBody = await second.text();
+    assert.ok(secondBody.includes("beta"));
+    assert.ok(secondBody.includes("3 entries, folded fresh"));
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the served explorer page is live too, and other paths are 404", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(
+    logPath,
+    lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })),
+    "utf8",
+  );
+  const server = serveLog(
+    logPath,
+    (path) => {
+      const records = new Log(path).readAll();
+      return { html: renderExploreHtml(path, records), entries: records.length };
+    },
+    0,
+  );
+  try {
+    const base = await baseUrl(server);
+    const page = await fetch(`${base}/`);
+    assert.equal(page.status, 200);
+    const body = await page.text();
+    assert.ok(body.includes("acta explore"));
+    assert.ok(body.includes("served at"));
+    const missing = await fetch(`${base}/elsewhere`);
+    assert.equal(missing.status, 404);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the CLI serve form stays up and answers (the wiring, end to end)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(
+    logPath,
+    lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })),
+    "utf8",
+  );
+  const port = 8945;
+  const child: ChildProcess = spawn(
+    process.execPath,
+    ["src/cli.ts", "explore", logPath, "--serve", "--port", String(port)],
+    { cwd: new URL("..", import.meta.url).pathname },
+  );
+  try {
+    const base = `http://127.0.0.1:${port}`;
+    let body = "";
+    for (let attempt = 0; attempt < 50 && !body; attempt += 1) {
+      try {
+        const response = await fetch(`${base}/`);
+        if (response.status === 200) body = await response.text();
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    assert.ok(body.includes("acta explore"), "the CLI server never answered");
+    assert.ok(body.includes("served at"));
+    assert.ok(body.includes("1 entries, folded fresh"));
+  } finally {
+    child.kill("SIGTERM");
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a log missing at request time answers 500 and the server stays up", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "absent.jsonl");
+  const server = serveLog(
+    logPath,
+    (path) => {
+      const folded = inspectLog(path);
+      return { html: renderInspectHtml(folded), entries: folded.entries };
+    },
+    0,
+  );
+  try {
+    const base = await baseUrl(server);
+    const gone = await fetch(`${base}/`);
+    assert.equal(gone.status, 500);
+    const goneBody = await gone.text();
+    assert.ok(goneBody.includes("no log at"));
+
+    writeFileSync(
+      logPath,
+      lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })),
+      "utf8",
+    );
+    const back = await fetch(`${base}/`);
+    assert.equal(back.status, 200);
+    assert.ok((await back.text()).includes("alpha"));
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
