@@ -7,7 +7,7 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { serveLog } from "../src/serve.ts";
 import { inspectLog, renderInspectHtml } from "../src/inspect.ts";
-import { renderExploreHtml } from "../src/explore.ts";
+import { exploreLogLive, renderExploreHtml } from "../src/explore.ts";
 import { Log, type LogRecord } from "../src/log.ts";
 
 // The live reading surface: the server holds no state, so a
@@ -118,6 +118,56 @@ test("the served explorer page is live too, and other paths are 404", async () =
   }
 });
 
+test("the served explorer in live form carries the poller and the fresh fold", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(
+    logPath,
+    lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })) +
+      lineOf(record(2, "verified", "verifier", { session: "alpha" })),
+    "utf8",
+  );
+  const server = serveLog(
+    logPath,
+    (path) => {
+      const records = new Log(path).readAll();
+      return { html: exploreLogLive(path), entries: records.length };
+    },
+    0,
+  );
+  try {
+    const base = await baseUrl(server);
+    const first = await fetch(`${base}/`);
+    assert.equal(first.status, 200);
+    const firstBody = await first.text();
+    // The live machinery rides the served page: the pollable
+    // data element, the poll cadence and the live line.
+    assert.ok(firstBody.includes('id="acta-data"'));
+    assert.ok(firstBody.includes("const POLL_MS = 3000"));
+    assert.ok(firstBody.includes("live: polling every 3s, last refreshed"));
+    assert.ok(firstBody.includes("2 entries, folded fresh"));
+
+    appendFileSync(
+      logPath,
+      lineOf(record(3, "deposit", "launcher", { session: "beta", head: "bbb" })),
+      "utf8",
+    );
+    const second = await fetch(`${base}/`);
+    assert.equal(second.status, 200);
+    const secondBody = await second.text();
+    // The page a poll fetches is the fresh fold: the new
+    // entry is in the pollable data, newest in the log, and
+    // the served line counts it.
+    assert.ok(secondBody.includes("beta"));
+    assert.ok(secondBody.includes("3 entries, folded fresh"));
+    const dataAt = secondBody.indexOf('id="acta-data"');
+    assert.ok(secondBody.indexOf('"seq":3', dataAt) > dataAt);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the CLI serve form stays up and answers (the wiring, end to end)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
   const logPath = join(dir, "operation.jsonl");
@@ -146,6 +196,9 @@ test("the CLI serve form stays up and answers (the wiring, end to end)", async (
     assert.ok(body.includes("acta explore"), "the CLI server never answered");
     assert.ok(body.includes("served at"));
     assert.ok(body.includes("1 entries, folded fresh"));
+    // The CLI's explore serve form is the live form.
+    assert.ok(body.includes('id="acta-data"'));
+    assert.ok(body.includes("const POLL_MS = 3000"));
   } finally {
     child.kill("SIGTERM");
     rmSync(dir, { recursive: true, force: true });

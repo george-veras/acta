@@ -46,7 +46,7 @@ import { Log } from "./log.ts";
 import { startMcpServer } from "./mcp.ts";
 import { ActaClient, awaitTransition } from "./client.ts";
 import { inspectLog, renderInspectHtml } from "./inspect.ts";
-import { exploreLog, renderExploreHtml } from "./explore.ts";
+import { exploreLog, exploreLogLive } from "./explore.ts";
 import { serveLog } from "./serve.ts";
 
 function arg(flag: string): string | undefined {
@@ -125,7 +125,7 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
       target,
       (logPath) => {
         const records = new Log(logPath).readAll();
-        return { html: renderExploreHtml(logPath, records), entries: records.length };
+        return { html: exploreLogLive(logPath), entries: records.length };
       },
       port,
     );

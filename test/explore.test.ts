@@ -148,6 +148,44 @@ test("a landing accumulates under its front in the landings slice", () => {
   assert.equal(slices.landings.subjects["item21-templates-email"].merge, "7f1c3dd");
 });
 
+test("the live page carries the feed: newest first, pollable data, the follow rule", () => {
+  const page = renderExploreHtml("/tmp/operation.jsonl", LOG, { live: true });
+  // The records ride a second time in an element the poller
+  // can re-read out of a fetched page.
+  assert.ok(page.includes('<script type="application/json" id="acta-data">'));
+  // The entry list is built newest first: the build walks
+  // the records in reverse, so the freshest entry's button is
+  // the first one in the list and the older ones roll down.
+  assert.ok(page.includes("for (let index = records.length - 1; index >= 0; index -= 1)"));
+  assert.ok(page.includes("function buildEntries()"));
+  // Selection reads the fold point off the button's data,
+  // never off its place in the list.
+  assert.ok(page.includes("button.dataset.point = String(index + 1)"));
+  assert.ok(page.includes("Number(button.dataset.point) === selected"));
+  // The poll cadence and the follow threshold are in the page.
+  assert.ok(page.includes("const POLL_MS = 3000"));
+  assert.ok(page.includes("setInterval(pollLive, POLL_MS)"));
+  assert.ok(page.includes("const FOLLOW_TOP_PX = 4"));
+  assert.ok(page.includes("entriesEl.scrollTop <= FOLLOW_TOP_PX"));
+  assert.ok(page.includes('id="live-line"'));
+  assert.ok(page.includes("live: polling every 3s, last refreshed"));
+  // The records are mutable in the live form: a poll replaces them.
+  assert.ok(page.includes("let records = DATA.records"));
+});
+
+test("the static page carries none of the live machinery and keeps log order", () => {
+  const page = renderExploreHtml("/tmp/operation.jsonl", LOG);
+  assert.ok(!page.includes("acta-data"));
+  assert.ok(!page.includes("POLL_MS"));
+  assert.ok(!page.includes("pollLive"));
+  assert.ok(!page.includes("live: polling"));
+  assert.ok(!page.includes("dataset.point"));
+  assert.ok(!page.includes("buildEntries"));
+  assert.ok(page.includes("const records = DATA.records"));
+  // Log order: the first entry's record precedes the last one's.
+  assert.ok(page.indexOf('"seq":1') < page.indexOf('"seq":4'));
+});
+
 test("the rendered page's inline fold knows the front field too", () => {
   const page = renderExploreHtml("/tmp/operation.jsonl", [
     record(
