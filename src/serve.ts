@@ -52,11 +52,14 @@ function plain(response: ServerResponse, status: number, body: string): void {
   response.end(body);
 }
 
+export type EventsExtra = (logPath: string) => Record<string, unknown>;
+
 export function serveLog(
   logPath: string,
   render: LogRenderer,
   port: number,
   foldState?: LogStateFolder,
+  eventsExtra?: EventsExtra,
 ): Server {
   const foldEnvelope = (): { entries: number; body: string } => {
     const folded = foldState!(logPath);
@@ -67,6 +70,7 @@ export function serveLog(
         entries: folded.entries,
         servedAt: new Date().toISOString(),
         state: folded.state,
+        ...(eventsExtra ? eventsExtra(logPath) : {}),
       }),
     };
   };

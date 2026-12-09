@@ -46,7 +46,12 @@ import { Log } from "./log.ts";
 import { startMcpServer } from "./mcp.ts";
 import { ActaClient, awaitTransition } from "./client.ts";
 import { inspectFoldedState, inspectLog, renderInspectHtml } from "./inspect.ts";
-import { exploreFoldedState, exploreLog, exploreLogLive } from "./explore.ts";
+import {
+  exploreFoldedState,
+  exploreLog,
+  exploreLogLive,
+  exploreSurfaceStamp,
+} from "./explore.ts";
 import { serveLog } from "./serve.ts";
 
 function arg(flag: string): string | undefined {
@@ -122,6 +127,7 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
   }
   if (process.argv.includes("--serve")) {
     const port = Number(arg("--port") ?? "8932");
+    let surfaceStamp = "";
     serveLog(
       target,
       (logPath) => {
@@ -130,6 +136,10 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
       },
       port,
       exploreFoldedState,
+      (logPath) => {
+        if (!surfaceStamp) surfaceStamp = exploreSurfaceStamp(logPath);
+        return { records: new Log(logPath).readAll(), surface: surfaceStamp };
+      },
     );
     console.log(`acta explore serving ${target} at http://127.0.0.1:${port}/`);
     // The server holds the process open from here; park the
