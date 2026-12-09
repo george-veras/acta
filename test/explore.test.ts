@@ -245,3 +245,42 @@ test("the rendered page's inline fold knows the task field too", () => {
   assert.ok(page.includes('typeof record.task === "string"'));
   assert.ok(page.includes("n1-pacote"));
 });
+
+const WORK_LOG: LogRecord[] = [
+  record(
+    1,
+    "workDeclared",
+    "coordinator",
+    { task: "contract-build", worker: "deco-agent", class: "agent", front: "acta-agora-ao-vivo" },
+    "work",
+  ),
+  record(
+    2,
+    "workDeposited",
+    "coordinator",
+    { task: "contract-build", artifact: "/tmp/build" },
+    "work",
+  ),
+  record(3, "deposit", "launcher", { session: "alpha", report: "/tmp/a.md", head: "aaa" }),
+];
+
+test("the fold names the actor: declared by the worker, inherited by the subject's later records", () => {
+  const points = foldExplorer(WORK_LOG);
+  const atDeposit = publicTree(points[2]) as {
+    slices: { work: { subjects: Record<string, Record<string, unknown>> } };
+  };
+  assert.equal(atDeposit.slices.work.subjects["contract-build"]._actor, "deco-agent");
+  const full = publicTree(points[3]) as {
+    slices: { sessions: { subjects: Record<string, Record<string, unknown>> } };
+  };
+  assert.equal(full.slices.sessions.subjects.alpha._actor, undefined);
+});
+
+test("the page's entry lines carry the actor beside the seat, in both forms", () => {
+  for (const live of [false, true]) {
+    const page = renderExploreHtml("/tmp/operation.jsonl", WORK_LOG, { live });
+    assert.ok(page.includes("function actorFor(record)"), `actorFor missing (live=${live})`);
+    assert.ok(page.includes('class="actor"'), `actor span missing (live=${live})`);
+    assert.ok(page.includes("#entries .actor"), `actor style missing (live=${live})`);
+  }
+});
