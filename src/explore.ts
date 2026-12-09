@@ -112,6 +112,18 @@ export function applyRecord(state: ExploredState, record: LogRecord): ExploredSt
   };
 }
 
+// The explorer's fold as the serve mode's state contract
+// supplies it: the public tree of the state after the whole
+// log, with the entry count it folded.
+export function exploreFoldedState(logPath: string): { entries: number; state: unknown } {
+  const records = new Log(logPath).readAll();
+  const points = foldExplorer(records);
+  return {
+    entries: records.length,
+    state: publicTree(points[points.length - 1]),
+  };
+}
+
 // Every point of the log: index 0 is the empty state, index N
 // is the state after the first N records.
 export function foldExplorer(records: LogRecord[]): ExploredState[] {
