@@ -11,8 +11,8 @@ import { Log, type LogRecord } from "./log.ts";
 // The fold is config-free, like the inspector's: it derives
 // what the log proves without the embedder's configuration.
 // A record names its slice; a payload that names a subject
-// (its "session" or "deadline" field) accumulates under that
-// subject, later fields overwriting earlier ones, and every
+// (its "session", "deadline" or "front" field) accumulates
+// under that subject, later fields overwriting earlier ones, and every
 // subject and slice carries the stamp of its last write (the
 // seat, the transition, the version), because in Acta the
 // state carries authorship. A payload without a subject
@@ -63,6 +63,7 @@ export function subjectOfPayload(payload: unknown): string | null {
   if (!record) return null;
   if (typeof record.session === "string") return record.session;
   if (typeof record.deadline === "string") return record.deadline;
+  if (typeof record.front === "string") return record.front;
   return null;
 }
 
@@ -279,6 +280,7 @@ function subjectOf(payload) {
   if (!record) return null;
   if (typeof record.session === "string") return record.session;
   if (typeof record.deadline === "string") return record.deadline;
+  if (typeof record.front === "string") return record.front;
   return null;
 }
 function emptyState() { return { version: 0, slices: {} }; }
