@@ -10,6 +10,7 @@ import {
   renderExploreHtml,
   subjectOfPayload,
   surfaceStampOfPage,
+  exploreSurfaceStamp,
 } from "../src/explore.ts";
 
 // The store explorer: a prefix fold of a log alone. The
@@ -311,4 +312,20 @@ test("the live page reloads itself when its code is stale, restoring the reader'
   assert.ok(page.includes('meta[name="acta-surface"]'), "the poller never reads the stamp");
   assert.ok(page.includes('"point-" + selected'), "the reload does not preserve the point");
   assert.ok(page.includes("#point-"), "the point is never restored after the reload");
+});
+
+test("the live page streams: it opens the events stream and keeps the poll only as fallback", () => {
+  const page = renderExploreHtml("/tmp/operation.jsonl", WORK_LOG, { live: true });
+  assert.ok(page.includes('new EventSource("/events")'), "the page never opens the stream");
+  assert.ok(page.includes("function acceptFresh(fresh)"), "the page has no shared fold acceptance");
+  assert.ok(page.includes("function startPolling()"), "the polling fallback is missing");
+  assert.ok(page.includes("envelope.records"), "the page ignores the records the envelope carries");
+  assert.ok(page.includes("envelope.surface"), "the page ignores the surface the envelope carries");
+});
+
+test("the surface stamp helper reads the same stamp a live page carries", () => {
+  const page = renderExploreHtml("/tmp/operation.jsonl", WORK_LOG, { live: true });
+  const match = /name="acta-surface" content="([0-9a-f]+)"/.exec(page);
+  assert.ok(match);
+  assert.equal(exploreSurfaceStamp("/tmp/operation.jsonl"), match[1]);
 });

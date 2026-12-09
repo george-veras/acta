@@ -303,13 +303,14 @@ buildEntries();`,
     button.classList.toggle("selected", Number(button.dataset.point) === selected);
   });`,
     poller: `
-// The live form keeps itself current: it polls the page's
-// own URL every 3 seconds. The server re-reads and re-folds
-// the log on every request, so the fetched page is the fresh
-// fold; its records ride in the acta-data element, and this
-// page re-renders only when the fold actually changed (the
-// record count or the last version moved), so an idle page
-// does no DOM work. While the reader is at the top of the
+// The live form keeps itself current by streaming: it opens
+// the server's /events stream, whose envelopes carry the
+// records themselves, and re-renders when an envelope moves
+// the fold. The 3-second poll of the page's own URL survives
+// only as the fallback for a stream that closes for good.
+// An accepted fold re-renders only when it actually changed
+// (the record count or the last version moved), so an idle
+// page does no DOM work. While the reader is at the top of the
 // entries list the view follows the log: the selection moves
 // to the new latest point and the list stays pinned to the
 // top. A reader who scrolled down to study an entry is not
@@ -328,26 +329,7 @@ function selectedButton() {
     (button) => Number(button.dataset.point) === selected,
   );
 }
-async function pollLive() {
-  let fresh;
-  try {
-    const response = await fetch(window.location.href, { cache: "no-store" });
-    if (!response.ok) return;
-    const doc = new DOMParser().parseFromString(await response.text(), "text/html");
-    const el = doc.getElementById("acta-data");
-    if (!el) return;
-    fresh = JSON.parse(el.textContent).records;
-  } catch {
-    return;
-  }
-  if (liveLineEl) {
-    liveLineEl.textContent =
-      "live: polling every 3s, last refreshed " + new Date().toISOString()
-      + (surfacePending
-        ? " · a newer page is available and refreshes when you return to the top"
-        : "");
-  }
-  const freshSurface = doc.querySelector('meta[name="acta-surface"]')?.content;
+function noteSurface(freshSurface) {
   const ownSurface = document.querySelector('meta[name="acta-surface"]')?.content;
   if (freshSurface && ownSurface && freshSurface !== ownSurface) {
     surfacePending = true;
@@ -355,8 +337,16 @@ async function pollLive() {
   if (surfacePending && entriesEl.scrollTop <= FOLLOW_TOP_PX) {
     location.hash = "point-" + selected;
     location.reload();
-    return;
+    return true;
   }
+  return false;
+}
+function pendingNote() {
+  return surfacePending
+    ? " · a newer page is available and refreshes when you return to the top"
+    : "";
+}
+function acceptFresh(fresh) {
   const lastVersion = records.length ? records[records.length - 1].version : 0;
   const freshVersion = fresh.length ? fresh[fresh.length - 1].version : 0;
   if (fresh.length === records.length && freshVersion === lastVersion) return;
@@ -378,7 +368,55 @@ async function pollLive() {
     }
   }
 }
-setInterval(pollLive, POLL_MS);
+async function pollLive() {
+  let fresh;
+  let doc;
+  try {
+    const response = await fetch(window.location.href, { cache: "no-store" });
+    if (!response.ok) return;
+    doc = new DOMParser().parseFromString(await response.text(), "text/html");
+    const el = doc.getElementById("acta-data");
+    if (!el) return;
+    fresh = JSON.parse(el.textContent).records;
+  } catch {
+    return;
+  }
+  if (liveLineEl) {
+    liveLineEl.textContent =
+      "live: polling every 3s, last refreshed " + new Date().toISOString()
+      + pendingNote();
+  }
+  if (noteSurface(doc.querySelector('meta[name="acta-surface"]')?.content)) return;
+  acceptFresh(fresh);
+}
+let pollingStarted = false;
+function startPolling() {
+  if (pollingStarted) return;
+  pollingStarted = true;
+  setInterval(pollLive, POLL_MS);
+}
+try {
+  const source = new EventSource("/events");
+  source.onmessage = (event) => {
+    let envelope;
+    try {
+      envelope = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (liveLineEl) {
+      liveLineEl.textContent =
+        "live: streaming, last event " + new Date().toISOString() + pendingNote();
+    }
+    if (noteSurface(envelope.surface)) return;
+    if (Array.isArray(envelope.records)) acceptFresh(envelope.records);
+  };
+  source.onerror = () => {
+    if (source.readyState === EventSource.CLOSED) startPolling();
+  };
+} catch {
+  startPolling();
+}
 `,
   };
 }
@@ -409,6 +447,17 @@ export function surfaceStampOfPage(
   normalized = normalized.replace(/entries: \d+\./, "entries: N.");
   normalized = normalized.replace(/last refreshed [^<"]+/, "last refreshed STAMP");
   return createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+}
+
+// The live page's surface stamp, read off a canonical render:
+// the stamp is normalized free of data, so any render of the
+// same code carries the same one. The serve mode rides it in
+// the /events envelope, letting a streaming page notice its
+// own code went stale without fetching the page.
+export function exploreSurfaceStamp(logPath: string): string {
+  const page = renderExploreHtml(logPath, [], { live: true });
+  const match = /name="acta-surface" content="([0-9a-f]+)"/.exec(page);
+  return match ? match[1] : "";
 }
 
 export function renderExploreHtml(

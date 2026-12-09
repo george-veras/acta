@@ -345,3 +345,39 @@ test("the events stream sends the state on connect and pushes the new fold when 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the events envelope carries the caller's extra fields, records and surface for the explorer", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(
+    logPath,
+    lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })),
+    "utf8",
+  );
+  const server = serveLog(
+    logPath,
+    (path) => {
+      const folded = inspectLog(path);
+      return { html: renderInspectHtml(folded), entries: folded.entries };
+    },
+    0,
+    (path) => {
+      const folded = inspectLog(path);
+      const { records: _records, ...state } = folded;
+      return { entries: folded.entries, state };
+    },
+    () => ({ records: [{ seq: 1 }], surface: "abc123" }),
+  );
+  try {
+    const base = await baseUrl(server);
+    const state = (await (await fetch(`${base}/state.json`)).json()) as {
+      records?: unknown;
+      surface?: string;
+    };
+    assert.equal(state.surface, "abc123");
+    assert.deepEqual(state.records, [{ seq: 1 }]);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
