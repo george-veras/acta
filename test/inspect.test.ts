@@ -330,3 +330,97 @@ test("cli: the JSON form carries the landing inside the card", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function workDeclared(
+  seq: number,
+  task: string,
+  front: string,
+  worker = "agent-n1",
+  workerClass = "agent",
+): LogRecord {
+  return record(
+    seq,
+    "workDeclared",
+    "coordinator",
+    { task, worker, class: workerClass, front },
+    "work",
+  );
+}
+
+function workDeposited(seq: number, task: string, artifact: string): LogRecord {
+  return record(seq, "workDeposited", "coordinator", { task, artifact }, "work");
+}
+
+test("fold: a declared agent task closed by its deposit stands beside its front", () => {
+  const folded = foldLog("log.jsonl", [
+    workDeclared(1, "n1-pacote", "correcao-n1"),
+    workDeposited(2, "n1-pacote", "/tmp/n1/v1-fecho.md"),
+  ]);
+  assert.equal(folded.work.length, 1);
+  const entry = folded.work[0];
+  assert.equal(entry.task, "n1-pacote");
+  assert.equal(entry.worker, "agent-n1");
+  assert.equal(entry.workerClass, "agent");
+  assert.equal(entry.front, "correcao-n1");
+  assert.equal(entry.status, "deposited");
+  assert.equal(entry.artifact, "/tmp/n1/v1-fecho.md");
+  assert.equal(entry.declaredSeq, 1);
+  assert.equal(entry.closedSeq, 2);
+  const card = folded.sessions.find((s) => s.session === "correcao-n1");
+  assert.ok(card, "the front the work serves earns its card");
+  assert.equal(card.work.length, 1);
+  assert.equal(card.work[0].task, "n1-pacote");
+  const page = renderInspectHtml(folded);
+  assert.match(page, /work: task n1-pacote, worker agent-n1 \(agent\)/);
+  assert.match(page, /deposit: \/tmp\/n1\/v1-fecho\.md/);
+});
+
+test("fold: a declaration with no deposit stands open, on the card and in the work list", () => {
+  const folded = foldLog("log.jsonl", [workDeclared(1, "v1-pecas", "correcao-v1")]);
+  assert.equal(folded.work.length, 1);
+  assert.equal(folded.work[0].status, "declared");
+  const page = renderInspectHtml(folded);
+  assert.match(page, /deposit: none recorded, the declaration stands open/);
+  assert.match(page, /<h2>Work<\/h2>/);
+});
+
+test("fold: an instantaneous act is a single recorded entry, never a pair", () => {
+  const folded = foldLog("log.jsonl", [
+    record(
+      1,
+      "actRecorded",
+      "coordinator",
+      { kind: "plano-sucessor", front: "plano-sucessor", artifact: "/tmp/plano-vigente.md" },
+      "work",
+    ),
+  ]);
+  assert.equal(folded.work.length, 1);
+  const entry = folded.work[0];
+  assert.equal(entry.task, null);
+  assert.equal(entry.kind, "plano-sucessor");
+  assert.equal(entry.status, "recorded");
+  assert.equal(entry.artifact, "/tmp/plano-vigente.md");
+  const card = folded.sessions.find((s) => s.session === "plano-sucessor");
+  assert.equal(card?.work.length, 1);
+  const page = renderInspectHtml(folded);
+  assert.match(page, /act: plano-sucessor, recorded/);
+});
+
+test("fold: a deposit whose declaration the log does not carry still stands", () => {
+  const folded = foldLog("log.jsonl", [workDeposited(1, "orfa", "/tmp/orfa.md")]);
+  assert.equal(folded.work.length, 1);
+  assert.equal(folded.work[0].status, "deposited");
+  assert.equal(folded.work[0].artifact, "/tmp/orfa.md");
+  assert.equal(folded.work[0].declaredSeq, undefined);
+});
+
+test("fold: a second deposit for the same task does not overwrite the first", () => {
+  const folded = foldLog("log.jsonl", [
+    workDeclared(1, "n1-pacote", "correcao-n1"),
+    workDeposited(2, "n1-pacote", "/tmp/first.md"),
+    workDeposited(3, "n1-pacote", "/tmp/second.md"),
+  ]);
+  assert.equal(folded.work.length, 1);
+  assert.equal(folded.work[0].artifact, "/tmp/first.md");
+  assert.equal(folded.work[0].closedSeq, 2);
+});

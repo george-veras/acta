@@ -27,6 +27,19 @@ import { Log, type LogRecord } from "./log.ts";
 // hand still reads not-deposited in the deposit column, which is
 // the truth, and carries the landing, with its merge commit,
 // next to it.
+//
+// Work records (the `workDeclared`, `workDeposited` and
+// `actRecorded` transitions, seat `coordinator`) are the third
+// kind of fact: the work the fleet's sessions never see, done by
+// agents the coordinator spawned on her own engine and by the
+// coordinator herself. A declaration names the worker, its class
+// and the front it serves, and stands open until its deposit
+// names the artifact delivered; an instantaneous desk act (a
+// delivery, a plan landing, a correction's discharge) is a
+// single `actRecorded` record instead of a pair. The fold keeps
+// every work record on the card of the front it serves and in
+// the work list, so a declaration whose deposit never came is
+// as visible as a session that never deposited.
 
 export interface InspectedDeposit {
   seq: number;
@@ -47,6 +60,24 @@ export interface InspectedLanding {
 
 export type InspectedVerdict = "verified" | "failed" | "pending" | "not-deposited";
 
+export type InspectedWorkStatus = "declared" | "deposited" | "recorded";
+
+export interface InspectedWork {
+  task: string | null;
+  kind: string | null;
+  worker?: string;
+  workerClass?: string;
+  front?: string;
+  status: InspectedWorkStatus;
+  artifact?: string;
+  detail?: string;
+  seat: string;
+  declaredSeq?: number;
+  declaredAt?: string;
+  closedSeq?: number;
+  closedAt?: string;
+}
+
 export interface InspectedSession {
   session: string;
   deposit: InspectedDeposit | null;
@@ -56,6 +87,7 @@ export interface InspectedSession {
   verificationError?: string;
   landing: InspectedLanding | null;
   deadlines: InspectedDeadline[];
+  work: InspectedWork[];
 }
 
 export type InspectedDeadlineStatus = "satisfied" | "missed" | "open";
@@ -95,6 +127,7 @@ export interface Inspection {
   records: LogRecord[];
   sessions: InspectedSession[];
   deadlines: InspectedDeadline[];
+  work: InspectedWork[];
 }
 
 function asRecord(payload: unknown): Record<string, unknown> | null {
@@ -153,11 +186,15 @@ export function foldLog(
         verdict: "not-deposited",
         landing: null,
         deadlines: [],
+        work: [],
       };
       sessions.set(name, found);
     }
     return found;
   };
+
+  const work: InspectedWork[] = [];
+  const workByTask = new Map<string, InspectedWork>();
 
   for (const record of records) {
     const session = stringField(record.payload, "session");
@@ -187,6 +224,77 @@ export function foldLog(
         card.verdictAt = record.at;
         card.verdictSeat = record.seat;
         card.verificationError = stringField(record.payload, "error");
+      }
+    } else if (
+      record.transition === "workDeclared" ||
+      record.transition === "workDeposited" ||
+      record.transition === "actRecorded"
+    ) {
+      // Work records: a declaration opens a task, a deposit
+      // closes it with the artifact delivered, and an act is a
+      // single closed record. The fold keeps the first
+      // declaration of a task and the first deposit that closes
+      // it, as it does for deposits and landings; a deposit
+      // whose declaration the log does not carry still stands,
+      // as its own entry, never silently dropped. Every record
+      // also stands on the card of the front it serves.
+      if (record.transition === "workDeclared") {
+        const task = stringField(record.payload, "task");
+        if (task && !workByTask.has(task)) {
+          const entry: InspectedWork = {
+            task,
+            kind: null,
+            worker: stringField(record.payload, "worker"),
+            workerClass: stringField(record.payload, "class"),
+            front: stringField(record.payload, "front"),
+            status: "declared",
+            detail: stringField(record.payload, "detail"),
+            seat: record.seat,
+            declaredSeq: record.seq,
+            declaredAt: record.at,
+          };
+          workByTask.set(task, entry);
+          work.push(entry);
+          if (entry.front) sessionOf(entry.front).work.push(entry);
+        }
+      } else if (record.transition === "workDeposited") {
+        const task = stringField(record.payload, "task");
+        if (task) {
+          let entry = workByTask.get(task);
+          if (!entry) {
+            entry = {
+              task,
+              kind: null,
+              front: stringField(record.payload, "front"),
+              status: "deposited",
+              seat: record.seat,
+            };
+            workByTask.set(task, entry);
+            work.push(entry);
+            if (entry.front) sessionOf(entry.front).work.push(entry);
+          }
+          if (entry.status === "declared" || entry.declaredSeq === undefined) {
+            entry.status = "deposited";
+            entry.artifact = stringField(record.payload, "artifact");
+            entry.detail ??= stringField(record.payload, "detail");
+            entry.closedSeq = record.seq;
+            entry.closedAt = record.at;
+          }
+        }
+      } else {
+        const entry: InspectedWork = {
+          task: null,
+          kind: stringField(record.payload, "kind") ?? null,
+          front: stringField(record.payload, "front"),
+          status: "recorded",
+          artifact: stringField(record.payload, "artifact"),
+          detail: stringField(record.payload, "detail"),
+          seat: record.seat,
+          closedSeq: record.seq,
+          closedAt: record.at,
+        };
+        work.push(entry);
+        if (entry.front) sessionOf(entry.front).work.push(entry);
       }
     } else if (record.transition === "landed") {
       // A landing names its front, not a session: the front may
@@ -289,6 +397,7 @@ export function foldLog(
     records,
     sessions: [...sessions.values()],
     deadlines,
+    work,
   };
 }
 
@@ -309,11 +418,36 @@ function esc(value: string): string {
 function subjectOf(record: LogRecord): string {
   const session = stringField(record.payload, "session");
   if (session) return session;
+  const task = stringField(record.payload, "task");
+  if (task) return task;
   const front = stringField(record.payload, "front");
   if (front) return front;
   const deadline = stringField(record.payload, "deadline");
   if (deadline) return `deadline: ${deadline}`;
   return "";
+}
+
+function workLine(entry: InspectedWork): string {
+  if (entry.status === "recorded") {
+    return (
+      `<p>act: ${esc(entry.kind ?? "")}, recorded ${esc(entry.closedAt ?? "")}, seat ${esc(entry.seat)}` +
+      (entry.artifact ? `, artifact: ${esc(entry.artifact)}` : "") +
+      `</p>`
+    );
+  }
+  const head =
+    `<p>work: task ${esc(entry.task ?? "")}` +
+    (entry.worker ? `, worker ${esc(entry.worker)}` : "") +
+    (entry.workerClass ? ` (${esc(entry.workerClass)})` : "") +
+    (entry.declaredAt ? `, declared ${esc(entry.declaredAt)}` : "") +
+    `</p>`;
+  if (entry.status === "deposited") {
+    return (
+      head +
+      `<p>deposit: ${esc(entry.artifact ?? "")}, recorded ${esc(entry.closedAt ?? "")}</p>`
+    );
+  }
+  return head + `<p>deposit: none recorded, the declaration stands open</p>`;
 }
 
 // Render the folded state as one self-contained page: no external
@@ -367,9 +501,44 @@ export function renderInspectHtml(inspection: Inspection): string {
                 `<p>landing: merged as PR ${esc(card.landing.pr)}, merge commit ${esc(card.landing.merge)}, recorded ${esc(card.landing.at)}, seat ${esc(card.landing.seat)}</p>`,
               );
             }
+            for (const entry of card.work) {
+              lines.push(workLine(entry));
+            }
             for (const deadline of card.deadlines) {
               lines.push(`<p>deadline ${esc(deadline.name)}: ${deadline.status}</p>`);
             }
+            return `<section class="card">\n${lines.join("\n")}\n</section>`;
+          })
+          .join("\n");
+
+  const workView =
+    inspection.work.length === 0
+      ? `<p class="empty">The log names no coordinator work.</p>`
+      : inspection.work
+          .map((entry) => {
+            const lines: string[] = [
+              `<h3>${esc(entry.task ?? entry.kind ?? "")}</h3>`,
+              `<p>status: ${entry.status}` +
+                (entry.front ? `, front: ${esc(entry.front)}` : "") +
+                (entry.worker ? `, worker: ${esc(entry.worker)}` : "") +
+                (entry.workerClass ? ` (${esc(entry.workerClass)})` : "") +
+                `, seat ${esc(entry.seat)}</p>`,
+            ];
+            if (entry.declaredAt) {
+              lines.push(`<p>declared: seq ${entry.declaredSeq}, ${esc(entry.declaredAt)}</p>`);
+            }
+            if (entry.status === "deposited") {
+              lines.push(
+                `<p>deposit: ${esc(entry.artifact ?? "")}, recorded ${esc(entry.closedAt ?? "")}</p>`,
+              );
+            } else if (entry.status === "recorded") {
+              lines.push(
+                `<p>artifact: ${esc(entry.artifact ?? "")}, recorded ${esc(entry.closedAt ?? "")}</p>`,
+              );
+            } else {
+              lines.push(`<p>deposit: none recorded, the declaration stands open</p>`);
+            }
+            if (entry.detail) lines.push(`<p>detail: ${esc(entry.detail)}</p>`);
             return `<section class="card">\n${lines.join("\n")}\n</section>`;
           })
           .join("\n");
@@ -417,7 +586,7 @@ export function renderInspectHtml(inspection: Inspection): string {
 <h1>acta inspect</h1>
 <p class="meta">log: ${esc(inspection.logPath)}</p>
 <p class="meta">entries: ${inspection.entries}</p>
-<p class="meta">sessions: ${inspection.sessions.length}; deadlines: ${inspection.deadlines.length}</p>
+<p class="meta">sessions: ${inspection.sessions.length}; deadlines: ${inspection.deadlines.length}; work: ${inspection.work.length}</p>
 
 <h2>Timeline</h2>
 <table>
@@ -427,6 +596,9 @@ ${timeline}
 
 <h2>Waves</h2>
 ${waves}
+
+<h2>Work</h2>
+${workView}
 
 <h2>Deadlines</h2>
 ${deadlinesView}

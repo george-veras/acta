@@ -202,3 +202,46 @@ test("the rendered page's inline fold knows the front field too", () => {
   assert.ok(page.includes('typeof record.front === "string"'));
   assert.ok(page.includes("item21-templates-email"));
 });
+
+test("subjectOfPayload reads task, after deadline and before front", () => {
+  assert.equal(subjectOfPayload({ task: "n1-pacote", front: "correcao-n1" }), "n1-pacote");
+  assert.equal(subjectOfPayload({ deadline: "d1", task: "t1", front: "f1" }), "d1");
+  assert.equal(subjectOfPayload({ session: "s1", task: "t1" }), "s1");
+});
+
+test("a work record accumulates under its task in the work slice, its front in the fields", () => {
+  const log: LogRecord[] = [
+    record(
+      1,
+      "workDeclared",
+      "coordinator",
+      { task: "n1-pacote", worker: "agent-n1", class: "agent", front: "correcao-n1" },
+      "work",
+    ),
+    record(2, "workDeposited", "coordinator", { task: "n1-pacote", artifact: "/tmp/v1-fecho.md" }, "work"),
+  ];
+  const points = foldExplorer(log);
+  const work = points[2].slices.work;
+  assert.equal(work.entries, 2);
+  assert.equal(work.lastSeat, "coordinator");
+  const subject = work.subjects["n1-pacote"];
+  assert.ok(subject, "the work stands under its task, not in the loose bucket");
+  assert.equal(subject.fields.front, "correcao-n1");
+  assert.equal(subject.fields.artifact, "/tmp/v1-fecho.md");
+  assert.equal(subject.writes, 2);
+  assert.deepEqual(work.loose, {});
+});
+
+test("the rendered page's inline fold knows the task field too", () => {
+  const page = renderExploreHtml("/tmp/operation.jsonl", [
+    record(
+      1,
+      "workDeclared",
+      "coordinator",
+      { task: "n1-pacote", worker: "agent-n1", class: "agent", front: "correcao-n1" },
+      "work",
+    ),
+  ]);
+  assert.ok(page.includes('typeof record.task === "string"'));
+  assert.ok(page.includes("n1-pacote"));
+});
