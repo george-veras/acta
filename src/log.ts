@@ -1,4 +1,18 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+
+// Write a whole file so no reader ever sees it half written: the
+// contents land in a sibling temp file and rename over the target,
+// which is atomic on the filesystems Acta runs on. The store's
+// sidecar books (effects, deadlines) and snapshots persist this way;
+// a plain writeFileSync can leave a torn file behind a crash, and a
+// second process rewriting from a stale snapshot can silently drop
+// keys another process already recorded.
+let tempCounter = 0;
+export function atomicWriteFileSync(path: string, contents: string): void {
+  const temp = `${path}.tmp-${process.pid}-${++tempCounter}`;
+  writeFileSync(temp, contents, "utf8");
+  renameSync(temp, path);
+}
 
 // One committed transition, as it stands in the append-only log.
 // Mirrors SPEC.md: { seq, version, at, seat, transition, slice, payload, baseVersion }.
@@ -38,7 +52,7 @@ export class Log {
 }
 
 export function writeSnapshot(path: string, snapshot: Snapshot): void {
-  writeFileSync(path, JSON.stringify(snapshot, null, 2) + "\n", "utf8");
+  atomicWriteFileSync(path, JSON.stringify(snapshot, null, 2) + "\n");
 }
 
 export function readSnapshot(path: string): Snapshot | null {
