@@ -41,7 +41,7 @@
   },
   "scripts": {
     "demo": "node examples/sketch.ts",
-    "test": "node --test test/s1.test.ts test/s2.test.ts test/s3.test.ts test/s4.test.ts test/s5.test.ts test/inspect.test.ts test/explore.test.ts test/serve.test.ts",
+    "test": "node --test test/s1.test.ts test/s2.test.ts test/s3.test.ts test/s4.test.ts test/s5.test.ts test/inspect.test.ts test/explore.test.ts test/serve.test.ts test/concurrency.test.ts",
     "build": "tsc -p tsconfig.json",
     "prepack": "npm run build"
   },

@@ -1,7 +1,8 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import type { ActaConfig, DeadlineDecl, EffectDecl } from "./config.ts";
 import { validate } from "./validate.ts";
-import { Log, type LogRecord, type Snapshot } from "./log.ts";
+import { Log, atomicWriteFileSync, type LogRecord, type Snapshot } from "./log.ts";
+import { FileLock, LockTimeoutError } from "./lock.ts";
 
 export type ProposeResult =
   | { ok: true; version: number; record: LogRecord }
@@ -79,6 +80,8 @@ export class Acta {
   private fxPending: number;
   private dlBook: Map<string, DeadlineRecord>;
   private dlPath: string | null;
+  private lockPath: string | null;
+  private lockDepth: number;
 
   constructor(config: ActaConfig, options: ActaOptions = {}) {
     this.config = config;
@@ -101,38 +104,152 @@ export class Acta {
     this.fxPath =
       options.effectsPath ?? (options.logPath ? options.logPath + ".effects.json" : null);
     this.fxBook = new Map();
-    if (this.fxPath && existsSync(this.fxPath)) {
-      const parsed = JSON.parse(readFileSync(this.fxPath, "utf8")) as Record<
-        string,
-        EffectRunRecord
-      >;
-      for (const [key, value] of Object.entries(parsed)) this.fxBook.set(key, value);
-    }
     this.dlPath =
       options.deadlinesPath ?? (options.logPath ? options.logPath + ".deadlines.json" : null);
     this.dlBook = new Map();
-    if (this.dlPath && existsSync(this.dlPath)) {
-      const parsed = JSON.parse(readFileSync(this.dlPath, "utf8")) as Record<
-        string,
-        DeadlineRecord
-      >;
-      for (const [key, value] of Object.entries(parsed)) this.dlBook.set(key, value);
+    this.lockPath = options.logPath ? options.logPath + ".lock" : null;
+    this.lockDepth = 0;
+    // Boot is a critical section: the log and both sidecar books are
+    // read under the store lock, so the snapshot this instance folds
+    // is one no other writer is halfway through replacing. The lock
+    // is released when the boot completes; nothing holds it between
+    // acts, so a long-lived instance never walls the others out.
+    this.withLock(() => {
+      if (this.fxPath && existsSync(this.fxPath)) {
+        const parsed = JSON.parse(readFileSync(this.fxPath, "utf8")) as Record<
+          string,
+          EffectRunRecord
+        >;
+        for (const [key, value] of Object.entries(parsed)) this.fxBook.set(key, value);
+      }
+      if (this.dlPath && existsSync(this.dlPath)) {
+        const parsed = JSON.parse(readFileSync(this.dlPath, "utf8")) as Record<
+          string,
+          DeadlineRecord
+        >;
+        for (const [key, value] of Object.entries(parsed)) this.dlBook.set(key, value);
+      }
+      if (this.log) {
+        const existing = this.log.readAll();
+        if (existing.length > 0) {
+          const replayed = Acta.replay(config, existing);
+          this.state = replayed.state;
+          this.version = replayed.version;
+          this.seq = existing.length;
+          // At-least-once recovery: versions committed before a crash
+          // whose effects never ran (or were never recorded) are due
+          // again at boot. The bookkeeping is what makes "again" safe.
+          for (const record of existing) this.scheduleEffects(record);
+          // Deadline satisfaction is derived from the log, so a
+          // deadline satisfied before a restart is still satisfied
+          // after it, with no bookkeeping to trust.
+          for (const record of existing) this.markSatisfied(record);
+        }
+      }
+    });
+  }
+
+  // Run fn inside this store's cross-process critical section. The
+  // sections are short and synchronous (a boot read, one commit, one
+  // sidecar persist), so the lock is held for milliseconds and never
+  // across an await. Nested calls (a commit whose deadline marking
+  // persists the deadline book) re-enter by depth instead of taking
+  // the lock twice. An in-memory store has no file to guard and runs
+  // fn directly: its commit queue already serializes its writers.
+  private withLock<T>(fn: () => T): T {
+    if (!this.lockPath) return fn();
+    if (this.lockDepth > 0) {
+      this.lockDepth += 1;
+      try {
+        return fn();
+      } finally {
+        this.lockDepth -= 1;
+      }
     }
-    if (this.log) {
-      const existing = this.log.readAll();
-      if (existing.length > 0) {
-        const replayed = Acta.replay(config, existing);
-        this.state = replayed.state;
-        this.version = replayed.version;
-        this.seq = existing.length;
-        // At-least-once recovery: versions committed before a crash
-        // whose effects never ran (or were never recorded) are due
-        // again at boot. The bookkeeping is what makes "again" safe.
-        for (const record of existing) this.scheduleEffects(record);
-        // Deadline satisfaction is derived from the log, so a
-        // deadline satisfied before a restart is still satisfied
-        // after it, with no bookkeeping to trust.
-        for (const record of existing) this.markSatisfied(record);
+    const lock = new FileLock(this.lockPath);
+    lock.acquire();
+    this.lockDepth = 1;
+    try {
+      return fn();
+    } finally {
+      this.lockDepth = 0;
+      lock.release();
+    }
+  }
+
+  // The append-time tail check, run inside the commit lock before a
+  // commit validates anything: if another process committed since
+  // this instance last looked, fold those records into this
+  // instance's state first, exactly as replay would, so the incoming
+  // proposal is judged against the true tail and takes the true next
+  // version and seq. The sidecar books are refreshed from disk in
+  // the same pass, so effects another process already recorded are
+  // not scheduled again and deadlines it registered or resolved are
+  // visible here. Without this, two instances booted from the same
+  // snapshot assigned the same versions, and replay, which skips
+  // records whose version does not advance, silently dropped the
+  // losing commits from the folded state.
+  private refreshFromDisk(): void {
+    if (!this.log) return;
+    const records = this.log.readAll();
+    if (records.length <= this.seq) return;
+    this.refreshEffectsFromDisk();
+    this.refreshDeadlinesFromDisk();
+    for (const record of records) {
+      if (record.version <= this.version) continue;
+      const decl = this.config.transitions[record.transition];
+      if (!decl) throw new Error(`log names unknown transition "${record.transition}"`);
+      this.state[record.slice] = decl.apply(
+        structuredClone(this.state[record.slice]),
+        structuredClone(record.payload),
+      );
+      this.version = record.version;
+      this.seq = record.seq;
+      this.markSatisfied(record);
+      this.scheduleEffects(record);
+    }
+  }
+
+  // Merge the on-disk effects book into memory: keys this instance
+  // has not seen are adopted; keys it holds are kept, because its
+  // own newest record for a key is at least as fresh as the disk's.
+  private refreshEffectsFromDisk(): void {
+    if (!this.fxPath || !existsSync(this.fxPath)) return;
+    const parsed = JSON.parse(readFileSync(this.fxPath, "utf8")) as Record<
+      string,
+      EffectRunRecord
+    >;
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!this.fxBook.has(key)) this.fxBook.set(key, value);
+    }
+  }
+
+  // Merge the on-disk deadline book into memory. A name this
+  // instance has not seen is adopted. For a name both hold, the
+  // further-advanced record wins: the higher resolution version,
+  // with a resolved status beating an open one at the same version.
+  // Deadline satisfaction is derived from the log, so the merged
+  // book can always be re-derived; the merge only keeps two live
+  // writers from clobbering each other's registrations.
+  private refreshDeadlinesFromDisk(): void {
+    if (!this.dlPath || !existsSync(this.dlPath)) return;
+    const parsed = JSON.parse(readFileSync(this.dlPath, "utf8")) as Record<
+      string,
+      DeadlineRecord
+    >;
+    for (const [name, disk] of Object.entries(parsed)) {
+      const mine = this.dlBook.get(name);
+      if (!mine) {
+        this.dlBook.set(name, disk);
+        continue;
+      }
+      const diskMark = disk.resolvedAtVersion ?? disk.registeredAtVersion;
+      const mineMark = mine.resolvedAtVersion ?? mine.registeredAtVersion;
+      if (
+        diskMark > mineMark ||
+        (diskMark === mineMark && mine.status === "open" && disk.status !== "open")
+      ) {
+        this.dlBook.set(name, disk);
       }
     }
   }
@@ -183,6 +300,30 @@ export class Acta {
     baseVersion?: number,
     token?: string,
   ): ProposeResult {
+    try {
+      return this.withLock(() =>
+        this.commitLocked(seat, transitionName, payload, baseVersion, token),
+      );
+    } catch (caught) {
+      // A store another writer holds past the lock timeout refuses
+      // the proposal as data, like every other refusal in Acta; it
+      // never writes over the other writer's tail.
+      if (caught instanceof LockTimeoutError) return { ok: false, reason: caught.message };
+      throw caught;
+    }
+  }
+
+  private commitLocked(
+    seat: string,
+    transitionName: string,
+    payload: unknown,
+    baseVersion?: number,
+    token?: string,
+  ): ProposeResult {
+    // Inside the lock, first catch up with every other writer: the
+    // baseVersion check below, the guard, and the version and seq
+    // this commit assigns are all read from the folded true tail.
+    this.refreshFromDisk();
     const decl = this.config.transitions[transitionName];
     if (!decl) return { ok: false, reason: `unknown transition "${transitionName}"` };
     if (!(seat in this.config.seats)) {
@@ -254,6 +395,19 @@ export class Acta {
   // undeclared transition, a seat the expiry transition does not
   // allow, or a due time that does not parse.
   registerDeadline(decl: DeadlineDecl): { ok: boolean; reason?: string } {
+    try {
+      return this.withLock(() => this.registerDeadlineLocked(decl));
+    } catch (caught) {
+      if (caught instanceof LockTimeoutError) return { ok: false, reason: caught.message };
+      throw caught;
+    }
+  }
+
+  private registerDeadlineLocked(decl: DeadlineDecl): { ok: boolean; reason?: string } {
+    // The duplicate-name check reads the merged book, so a name
+    // another process registered is refused here too, not silently
+    // overwritten by this instance's stale snapshot at persist time.
+    this.refreshDeadlinesFromDisk();
     if (this.dlBook.has(decl.name)) {
       return { ok: false, reason: `deadline "${decl.name}" is already registered` };
     }
@@ -297,6 +451,9 @@ export class Acta {
   // through the commit queue; a refused expiry stays open and the
   // refusal is returned, so the next check retries it in the open.
   async checkDeadlines(): Promise<{ name: string; result: ProposeResult }[]> {
+    // Deadlines registered by other processes are this check's
+    // business too: adopt them from the disk book before scanning.
+    this.withLock(() => this.refreshDeadlinesFromDisk());
     const nowMs = this.now().getTime();
     const outcomes: { name: string; result: ProposeResult }[] = [];
     for (const deadline of this.dlBook.values()) {
@@ -336,9 +493,17 @@ export class Acta {
 
   private persistDeadlines(): void {
     if (!this.dlPath) return;
-    const all: Record<string, DeadlineRecord> = {};
-    for (const [k, v] of this.dlBook) all[k] = v;
-    writeFileSync(this.dlPath, JSON.stringify(all, null, 2) + "\n", "utf8");
+    // Merge before writing, under the lock: the file this replaces
+    // may carry registrations and resolutions this instance has not
+    // seen, and a whole-file rewrite from memory alone would drop
+    // them. The write itself is atomic (temp file plus rename), so
+    // no reader ever meets the book half written.
+    this.withLock(() => {
+      this.refreshDeadlinesFromDisk();
+      const all: Record<string, DeadlineRecord> = {};
+      for (const [k, v] of this.dlBook) all[k] = v;
+      atomicWriteFileSync(this.dlPath as string, JSON.stringify(all, null, 2) + "\n");
+    });
   }
 
   private dueEffects(record: LogRecord): EffectDecl[] {
@@ -368,6 +533,10 @@ export class Acta {
 
   private async runEffectBody(effect: EffectDecl, record: LogRecord): Promise<void> {
     const key = `${effect.name}@${record.version}`;
+    // Another process may have recorded this key since it was
+    // scheduled here; look at the disk book before running, so the
+    // idempotency the book promises holds across processes too.
+    this.withLock(() => this.refreshEffectsFromDisk());
     if (this.fxBook.has(key)) return;
     this.fxCascade += 1;
     if (this.fxCascade > MAX_CASCADE_RUNS) {
@@ -415,9 +584,18 @@ export class Acta {
   private recordEffect(key: string, entry: EffectRunRecord): void {
     this.fxBook.set(key, entry);
     if (this.fxPath) {
-      const all: Record<string, EffectRunRecord> = {};
-      for (const [k, v] of this.fxBook) all[k] = v;
-      writeFileSync(this.fxPath, JSON.stringify(all, null, 2) + "\n", "utf8");
+      // Merge before writing, under the lock, for the same reason
+      // persistDeadlines does: before this fix, six processes
+      // recording effects against one log left only the last
+      // writer's keys in the book, and the lost keys made the next
+      // boot re-run effects that had in fact already run.
+      this.withLock(() => {
+        this.refreshEffectsFromDisk();
+        this.fxBook.set(key, entry);
+        const all: Record<string, EffectRunRecord> = {};
+        for (const [k, v] of this.fxBook) all[k] = v;
+        atomicWriteFileSync(this.fxPath as string, JSON.stringify(all, null, 2) + "\n");
+      });
     }
   }
 
