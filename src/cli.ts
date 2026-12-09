@@ -19,6 +19,7 @@
 //
 // Usage:
 //   acta inspect <log.jsonl> [--json] [--out <page.html>]
+//   acta explore <log.jsonl> [--out <page.html>]
 //   acta inspect --config <config.ts> --log <log.jsonl> [--tail 10]
 //   acta replay  --config <config.ts> --log <log.jsonl> [--to <version>]
 //   acta serve   --config <config.ts> --log <log.jsonl> --seat <seat>
@@ -39,6 +40,7 @@ import { Log } from "./log.ts";
 import { startMcpServer } from "./mcp.ts";
 import { ActaClient, awaitTransition } from "./client.ts";
 import { inspectLog, renderInspectHtml } from "./inspect.ts";
+import { exploreLog } from "./explore.ts";
 
 function arg(flag: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -84,11 +86,32 @@ if (command === "inspect" && process.argv[3] && !process.argv[3].startsWith("--"
   process.exit(0);
 }
 
+// The store explorer's form: one positional log path, no
+// config, like the inspector's. The page it renders is an
+// instrument, not a report: it folds the log prefix by prefix
+// in the browser, so the state at any entry is visitable.
+if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--")) {
+  const target = process.argv[3];
+  if (!existsSync(target)) {
+    console.error(`acta explore: no log at ${target}`);
+    process.exit(2);
+  }
+  const page = exploreLog(target);
+  const out = arg("--out");
+  if (out) {
+    writeFileSync(out, page, "utf8");
+    console.log(`wrote ${out}`);
+  } else {
+    console.log(page);
+  }
+  process.exit(0);
+}
+
 const configPath = arg("--config");
 const logPath = arg("--log");
 if (!command || !configPath || !logPath) {
   console.error(
-    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...]; or acta inspect <log.jsonl> [--json] [--out <page.html>]",
+    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...]; or acta inspect <log.jsonl> [--json] [--out <page.html>]; or acta explore <log.jsonl> [--out <page.html>]",
   );
   process.exit(2);
 }
