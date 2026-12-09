@@ -1,0 +1,149 @@
+import type { LogRecord } from "./log.ts";
+import { subjectOfPayload } from "./explore.ts";
+
+// The Agora page: the reference client of the state contract.
+// Where the explorer visits the log point by point, the Agora
+// reads the fold as a board: what work stands declared, what
+// landed, which sessions verified, and the acts each front
+// accumulated, checkpoints and actors included. It shows only
+// what the fold proves; a class the log does not prove does
+// not appear, it becomes a transition first.
+//
+// The board derivation is pure over the records, config-free
+// like the explorer's fold. The page embeds the records, the
+// script derives the same board in the browser, and the
+// serve mode's events stream pushes fresh records as the log
+// moves, so the board is live without polling; the poll of
+// the page itself survives as the stream's fallback.
+
+export interface AgoraSession {
+  name: string;
+  status: "verified" | "deposited" | "failed" | "missed";
+  version: number;
+}
+
+export interface AgoraTask {
+  name: string;
+  worker: string | null;
+  front: string | null;
+  status: "open" | "deposited";
+  declaredVersion: number;
+  depositedVersion: number | null;
+}
+
+export interface AgoraAct {
+  seq: number;
+  kind: string;
+  actor: string | null;
+  at: string;
+}
+
+export interface AgoraFront {
+  name: string;
+  landedPr: number | null;
+  checkpoints: string[];
+  acts: AgoraAct[];
+  lastVersion: number;
+}
+
+export interface AgoraBoard {
+  entries: number;
+  sessions: AgoraSession[];
+  tasks: AgoraTask[];
+  fronts: AgoraFront[];
+}
+
+function asRecord(payload: unknown): Record<string, unknown> | null {
+  return typeof payload === "object" && payload !== null
+    ? (payload as Record<string, unknown>)
+    : null;
+}
+
+function actorOf(payload: Record<string, unknown> | null): string | null {
+  if (!payload) return null;
+  if (typeof payload.worker === "string" && payload.worker) return payload.worker;
+  if (typeof payload.actor === "string" && payload.actor) return payload.actor;
+  return null;
+}
+
+export function agoraBoard(records: LogRecord[]): AgoraBoard {
+  const sessions = new Map<string, AgoraSession>();
+  const tasks = new Map<string, AgoraTask>();
+  const fronts = new Map<string, AgoraFront>();
+  const workerByTask = new Map<string, string>();
+
+  const frontOf = (name: string): AgoraFront => {
+    let front = fronts.get(name);
+    if (!front) {
+      front = { name, landedPr: null, checkpoints: [], acts: [], lastVersion: 0 };
+      fronts.set(name, front);
+    }
+    return front;
+  };
+
+  for (const record of records) {
+    const payload = asRecord(record.payload);
+    if (!payload) continue;
+    const subject = subjectOfPayload(record.payload);
+
+    if (record.slice === "sessions" && subject) {
+      const prior = sessions.get(subject);
+      let status: AgoraSession["status"] = prior?.status ?? "deposited";
+      if (record.transition === "verified") status = "verified";
+      if (record.transition === "verificationFailed" || record.transition === "effectFailed") {
+        status = "failed";
+      }
+      sessions.set(subject, { name: subject, status, version: record.version });
+    }
+    if (record.slice === "missed" && record.transition === "depositMissed" && subject) {
+      sessions.set(subject, { name: subject, status: "missed", version: record.version });
+    }
+    if (record.slice === "landings" && typeof payload.front === "string") {
+      const front = frontOf(payload.front);
+      if (typeof payload.pr === "number") front.landedPr = payload.pr;
+      front.lastVersion = record.version;
+    }
+    if (record.slice === "work") {
+      if (record.transition === "workDeclared" && typeof payload.task === "string") {
+        const worker = actorOf(payload);
+        if (worker) workerByTask.set(payload.task, worker);
+        tasks.set(payload.task, {
+          name: payload.task,
+          worker,
+          front: typeof payload.front === "string" ? payload.front : null,
+          status: "open",
+          declaredVersion: record.version,
+          depositedVersion: null,
+        });
+      }
+      if (record.transition === "workDeposited" && typeof payload.task === "string") {
+        const prior = tasks.get(payload.task);
+        if (prior) {
+          prior.status = "deposited";
+          prior.depositedVersion = record.version;
+        }
+      }
+      if (record.transition === "actRecorded" && typeof payload.front === "string") {
+        const front = frontOf(payload.front);
+        const kind = typeof payload.kind === "string" ? payload.kind : "act";
+        const actor =
+          actorOf(payload) ??
+          (typeof payload.task === "string" ? workerByTask.get(payload.task) ?? null : null);
+        front.acts.push({ seq: record.seq, kind, actor, at: record.at });
+        if (kind === "checkpoint") {
+          const detail = typeof payload.detail === "string" ? payload.detail : "";
+          const named = /Checkpoint ([a-z0-9-]+)/i.exec(detail);
+          front.checkpoints.push(named ? named[1] : detail.slice(0, 40) || "checkpoint");
+        }
+        front.lastVersion = record.version;
+      }
+    }
+  }
+
+  return {
+    entries: records.length,
+    sessions: [...sessions.values()].sort((a, b) => b.version - a.version),
+    tasks: [...tasks.values()].sort((a, b) => b.declaredVersion - a.declaredVersion),
+    fronts: [...fronts.values()].sort((a, b) => b.lastVersion - a.lastVersion),
+  };
+}

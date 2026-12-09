@@ -52,6 +52,7 @@ import {
   exploreLogLive,
   exploreSurfaceStamp,
 } from "./explore.ts";
+import { renderAgoraHtml } from "./agora-page.ts";
 import { serveLog } from "./serve.ts";
 
 function arg(flag: string): string | undefined {
@@ -139,6 +140,12 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
       (logPath) => {
         if (!surfaceStamp) surfaceStamp = exploreSurfaceStamp(logPath);
         return { records: new Log(logPath).readAll(), surface: surfaceStamp };
+      },
+      {
+        "/agora": (logPath) => {
+          const records = new Log(logPath).readAll();
+          return { html: renderAgoraHtml(logPath, records), entries: records.length };
+        },
       },
     );
     console.log(`acta explore serving ${target} at http://127.0.0.1:${port}/`);

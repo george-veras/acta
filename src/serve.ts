@@ -60,6 +60,7 @@ export function serveLog(
   port: number,
   foldState?: LogStateFolder,
   eventsExtra?: EventsExtra,
+  pages?: Record<string, LogRenderer>,
 ): Server {
   const foldEnvelope = (): { entries: number; body: string } => {
     const folded = foldState!(logPath);
@@ -147,7 +148,9 @@ export function serveLog(
       request.on("close", () => dropClient(response));
       return;
     }
-    if (request.url !== "/") {
+    const pageRenderer =
+      request.url === "/" ? render : pages?.[request.url ?? ""];
+    if (!pageRenderer) {
       plain(response, 404, "not found\n");
       return;
     }
@@ -157,7 +160,7 @@ export function serveLog(
     }
     let page: RenderedPage;
     try {
-      page = render(logPath);
+      page = pageRenderer(logPath);
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : String(caught);
       plain(response, 500, `acta serve: the fold failed: ${message}\n`);
