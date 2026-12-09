@@ -32,6 +32,7 @@ export interface ExploredSubject {
   transition: string;
   version: number;
   writes: number;
+  actor: string | null;
 }
 
 export interface ExploredSlice {
@@ -102,6 +103,11 @@ export function applyRecord(state: ExploredState, record: LogRecord): ExploredSt
       transition: record.transition,
       version: record.version,
       writes: (prior?.writes ?? 0) + 1,
+      actor:
+        (typeof payload.worker === "string" && payload.worker) ||
+        (typeof payload.actor === "string" && payload.actor) ||
+        prior?.actor ||
+        null,
     };
   } else if (payload) {
     slice.loose = { ...slice.loose, ...payload };
@@ -148,6 +154,7 @@ export function publicTree(state: ExploredState): Record<string, unknown> {
         _transition: entry.transition,
         _version: entry.version,
         _writes: entry.writes,
+        ...(entry.actor ? { _actor: entry.actor } : {}),
       };
     }
     slices[name] = {
@@ -245,9 +252,11 @@ function staticFragments(): ExploreFragments {
   const button = document.createElement("button");
   button.type = "button";
   const subject = subjectOf(record.payload);
+  const actor = actorFor(record);
   button.innerHTML = "#" + record.seq + " " + escapeHtml(record.transition)
     + ' <span class="seat">' + escapeHtml(record.seat) + "</span>"
-    + (subject ? " " + escapeHtml(subject) : "");
+    + (subject ? " " + escapeHtml(subject) : "")
+    + (actor ? ' <span class="actor">' + escapeHtml(actor) + "</span>" : "");
   button.addEventListener("click", () => select(index + 1));
   entriesEl.appendChild(button);
 });`,
@@ -279,9 +288,11 @@ function liveFragments(stamp: string, data: string): ExploreFragments {
     button.type = "button";
     button.dataset.point = String(index + 1);
     const subject = subjectOf(record.payload);
+    const actor = actorFor(record);
     button.innerHTML = "#" + record.seq + " " + escapeHtml(record.transition)
       + ' <span class="seat">' + escapeHtml(record.seat) + "</span>"
-      + (subject ? " " + escapeHtml(subject) : "");
+      + (subject ? " " + escapeHtml(subject) : "")
+      + (actor ? ' <span class="actor">' + escapeHtml(actor) + "</span>" : "");
     button.addEventListener("click", () => select(index + 1));
     entriesEl.appendChild(button);
   }
@@ -395,6 +406,7 @@ export function renderExploreHtml(
   #entries button:hover { background: #f2f2ec; }
   #entries button.selected { background: #e8e8da; }
   #entries .seat { color: #555; }
+  #entries .actor { color: #777; font-style: italic; }
   main { flex: 1 1 auto; min-width: 0; }
   .panel { border: 1px solid #d8d8d2; padding: 0.8rem 1rem; margin-bottom: 1rem; }
   .controls { display: flex; gap: 0.6rem; align-items: center; margin-bottom: 1rem; }
@@ -446,6 +458,29 @@ function subjectOf(payload) {
   if (typeof record.deadline === "string") return record.deadline;
   if (typeof record.task === "string") return record.task;
   if (typeof record.front === "string") return record.front;
+  return null;
+}
+let workerByTaskCache = null;
+function workerByTask() {
+  if (workerByTaskCache) return workerByTaskCache;
+  const map = {};
+  for (const r of records) {
+    const p = asRecord(r.payload);
+    if (p && typeof p.task === "string" && typeof p.worker === "string" && p.worker) {
+      map[p.task] = p.worker;
+    }
+  }
+  workerByTaskCache = map;
+  return map;
+}
+function actorFor(record) {
+  const payload = asRecord(record.payload);
+  if (!payload) return null;
+  if (typeof payload.worker === "string" && payload.worker) return payload.worker;
+  if (typeof payload.actor === "string" && payload.actor) return payload.actor;
+  if (typeof payload.task === "string" && workerByTask()[payload.task]) {
+    return workerByTask()[payload.task];
+  }
   return null;
 }
 function emptyState() { return { version: 0, slices: {} }; }
