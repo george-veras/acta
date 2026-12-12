@@ -1,4 +1,5 @@
 import type { LogRecord } from "./log.ts";
+import { CHECKPOINTS_CSS, CHECKPOINTS_SCRIPT } from "./checkpoints-view.ts";
 
 // The Agora page markup: one self-contained page whose script
 // derives the board from the records it embeds (the mirror of
@@ -14,7 +15,7 @@ function esc(value: string): string {
     .replaceAll('"', "&quot;");
 }
 
-const AGORA_SCRIPT = `
+const AGORA_SCRIPT = `${CHECKPOINTS_SCRIPT}
 function asRecord(payload) {
   return typeof payload === "object" && payload !== null ? payload : null;
 }
@@ -54,7 +55,9 @@ function board(records) {
     const subject = subjectOf(record.payload);
     if (record.slice === "sessions" && subject) {
       const prior = sessions.get(subject);
-      let status = prior ? prior.status : "deposited";
+      const lifeOnly = record.transition === "sessionDeclared" || record.transition === "checkpointHit";
+      let status = prior ? prior.status : (lifeOnly ? "declared" : "deposited");
+      if (record.transition === "deposit" && status === "declared") status = "deposited";
       if (record.transition === "verified") status = "verified";
       if (record.transition === "verificationFailed" || record.transition === "effectFailed") status = "failed";
       sessions.set(subject, { name: subject, status, version: record.version });
@@ -117,6 +120,7 @@ function board(records) {
     sessions: [...sessions.values()].sort((a, b) => b.version - a.version),
     tasks: [...tasks.values()].sort((a, b) => b.declaredVersion - a.declaredVersion),
     fronts: [...fronts.values()].sort((a, b) => b.lastVersion - a.lastVersion),
+    declared: sessionCheckpoints(records),
   };
 }
 function escapeHtml(text) {
@@ -171,10 +175,12 @@ function render(current) {
       ).join("")
     : '<p class="empty">no fronts in the fold.</p>';
   document.getElementById("agora-sessions").innerHTML = current.sessions.length
-    ? current.sessions.map((session) =>
-        '<div class="row">' + chip(session.status, session.status === "verified" ? "ok" : session.status === "missed" || session.status === "failed" ? "bad" : "live")
-        + " <strong>" + escapeHtml(session.name) + "</strong></div>",
-      ).join("")
+    ? current.sessions.map((session) => {
+        const view = current.declared.find((d) => d.session === session.name);
+        return '<div class="row">' + chip(session.status, session.status === "verified" ? "ok" : session.status === "missed" || session.status === "failed" ? "bad" : "live")
+          + " <strong>" + escapeHtml(session.name) + "</strong>"
+          + (view ? checkpointsBlockHtml(view) : "") + "</div>";
+      }).join("")
     : '<p class="empty">no sessions in the fold.</p>';
   const tail = records.slice(-15).reverse();
   document.getElementById("agora-feed").innerHTML = tail.map((record) => {
@@ -254,7 +260,7 @@ export function renderAgoraHtml(logPath: string, records: LogRecord[]): string {
   .chip.bad { background: #f6e0e0; }
   .chip.hit { background: #e8e8da; }
   .empty { color: #555; }
-</style>
+${CHECKPOINTS_CSS}</style>
 </head>
 <body>
 <h1>acta agora</h1>
