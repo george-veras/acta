@@ -306,6 +306,10 @@ test("the Agora board carries the open and the answered decisions, and the page 
         {
           decision: "venue",
           question: "Where does the launch happen?",
+          options: [
+            { id: "online", label: "Online" },
+            { id: "hall", label: "The hall" },
+          ],
           suggested: null,
           declaredAt: "2026-12-11T12:02:00.000Z",
           declaredSeq: 2,
@@ -320,7 +324,8 @@ test("the Agora board carries the open and the answered decisions, and the page 
 
     const page = renderAgoraHtml(logPath, records);
     assert.ok(page.includes(DECISIONS_SCRIPT), "the page does not embed the shared script");
-    assert.ok(page.includes('<h2>Decisions</h2><div id="agora-decisions">'), "the Decisions section is missing");
+    assert.ok(page.includes('<h2>Decisions</h2>'), "the Decisions section is missing");
+    assert.ok(page.includes('<div id="agora-decisions">'), "the Decisions section carries no decisions div");
     assert.ok(
       page.indexOf('id="agora-decisions"') < page.indexOf('id="agora-waits"'),
       "the Decisions section must stand above the Waits section",

@@ -1,4 +1,5 @@
-import { createServer, type Server, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type IncomingHttpHeaders, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { existsSync, watch, type FSWatcher } from "node:fs";
 import { HEARTBEAT_MS } from "./live-clock.ts";
 
@@ -39,6 +40,22 @@ import { HEARTBEAT_MS } from "./live-clock.ts";
 // before. The ping is what lets a page tell a still log from a
 // dead stream.
 //
+// The write routes: a caller may hand the server write routes
+// (options.writes, path to handler). They are the serve's only
+// mutation surface and they answer POST alone, under one
+// discipline the server applies before any handler runs: a
+// non-POST method is refused by name (405, allow: POST); a request
+// whose Origin, when present, or whose Referer, when present, is
+// not this page's own origin (http://127.0.0.1:<port> or
+// http://localhost:<port>, the loopback host the server binds,
+// on the port it holds) is refused by name (403), so a page on
+// another origin cannot drive a write through the owner's browser;
+// a body that is not JSON, or larger than 64 KiB, is refused by
+// name. Every refusal is a JSON body {ok: false, refusal, reason},
+// never a silent no-op. What a write route may write is the
+// handler's own, narrow authority (src/answer.ts). Without write
+// routes the server is the read surface it always was.
+//
 // A log missing at request time is a 500 with a plain message,
 // never a crash: the server stays up, and the next request
 // after the log returns answers normally. Any other path is
@@ -65,9 +82,94 @@ function plain(response: ServerResponse, status: number, body: string): void {
 
 export type EventsExtra = (logPath: string) => Record<string, unknown>;
 
+export interface WriteResult {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+export type WriteRoute = (logPath: string, body: unknown) => Promise<WriteResult>;
+
 export interface ServeOptions {
   // The ping cadence on the events stream; the tests shorten it.
   heartbeatMs?: number;
+  // The POST routes, path to handler; absent, the serve only reads.
+  writes?: Record<string, WriteRoute>;
+}
+
+const WRITE_BODY_CAP = 64 * 1024;
+
+function json(
+  response: ServerResponse,
+  status: number,
+  body: Record<string, unknown>,
+  headers: Record<string, string> = {},
+): void {
+  response.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    ...headers,
+  });
+  response.end(JSON.stringify(body) + "\n");
+}
+
+function refuse(
+  response: ServerResponse,
+  status: number,
+  refusal: string,
+  reason: string,
+  headers: Record<string, string> = {},
+): void {
+  json(response, status, { ok: false, refusal, reason }, headers);
+}
+
+// The same-origin rule of the write routes: an Origin, when
+// present, and a Referer, when present, must each name this page's
+// own origin. A request carrying neither (a local process, curl)
+// passes this rule: it stands inside the local-user trust boundary
+// the answer handler names (src/answer.ts).
+export function foreignOriginRefusal(
+  headers: IncomingHttpHeaders,
+  port: number,
+): { refusal: string; reason: string } | null {
+  const own = [`http://127.0.0.1:${port}`, `http://localhost:${port}`];
+  const origin = headers.origin;
+  if (origin !== undefined && !own.includes(origin)) {
+    return {
+      refusal: "foreign-origin",
+      reason: `foreign Origin: ${origin} is not this page's origin (${own.join(" or ")})`,
+    };
+  }
+  const referer = headers.referer;
+  if (referer !== undefined) {
+    let refererOrigin = "an unreadable Referer";
+    try {
+      refererOrigin = new URL(referer).origin;
+    } catch {
+      // stays unreadable, and an unreadable Referer is foreign
+    }
+    if (!own.includes(refererOrigin)) {
+      return {
+        refusal: "foreign-referer",
+        reason: `foreign Referer: ${referer} is not on this page's origin (${own.join(" or ")})`,
+      };
+    }
+  }
+  return null;
+}
+
+function readBody(request: IncomingMessage, cap: number): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let over = false;
+    request.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > cap) over = true;
+      else chunks.push(chunk);
+    });
+    request.on("end", () => resolve(over ? null : Buffer.concat(chunks).toString("utf8")));
+    request.on("error", reject);
+  });
 }
 
 export function serveLog(
@@ -153,7 +255,62 @@ export function serveLog(
     }
   };
 
+  const handleWrite = async (
+    request: IncomingMessage,
+    response: ServerResponse,
+    route: WriteRoute,
+  ): Promise<void> => {
+    if (request.method !== "POST") {
+      refuse(
+        response,
+        405,
+        "method-not-allowed",
+        `${request.url} answers POST only, not ${request.method}`,
+        { allow: "POST" },
+      );
+      return;
+    }
+    const port = (server.address() as AddressInfo).port;
+    const foreign = foreignOriginRefusal(request.headers, port);
+    if (foreign) {
+      refuse(response, 403, foreign.refusal, foreign.reason);
+      return;
+    }
+    const type = String(request.headers["content-type"] ?? "");
+    if (!/^application\/json\b/i.test(type)) {
+      refuse(response, 415, "not-json", `the body must be application/json, not ${type || "untyped"}`);
+      return;
+    }
+    const raw = await readBody(request, WRITE_BODY_CAP);
+    if (raw === null) {
+      refuse(response, 413, "body-too-large", `the body exceeds ${WRITE_BODY_CAP} bytes`);
+      return;
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      refuse(response, 400, "bad-body", "the body is not valid JSON");
+      return;
+    }
+    if (!existsSync(logPath)) {
+      refuse(response, 500, "no-log", `acta serve: no log at ${logPath}`);
+      return;
+    }
+    const result = await route(logPath, body);
+    json(response, result.status, result.body);
+  };
+
   const server = createServer((request, response) => {
+    const writeRoute = options?.writes?.[request.url ?? ""];
+    if (writeRoute) {
+      handleWrite(request, response, writeRoute).catch((caught: unknown) => {
+        const message = caught instanceof Error ? caught.message : String(caught);
+        if (!response.headersSent) refuse(response, 500, "write-failed", `acta serve: the write failed: ${message}`);
+        else response.end();
+      });
+      return;
+    }
     if (request.url === "/state.json" || request.url === "/events") {
       if (!foldState) {
         plain(response, 404, "not found\n");

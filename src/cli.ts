@@ -25,7 +25,10 @@
 //   acta inspect <log.jsonl> [--json] [--out <page.html>]
 //   acta inspect <log.jsonl> --serve [--port N]
 //   acta explore <log.jsonl> [--out <page.html>]
-//   acta explore <log.jsonl> --serve [--port N]
+//   acta explore <log.jsonl> --serve [--port N] [--config <config.ts>]
+//     (with --config, the serve mounts POST /agora/answer: the
+//     owner answers an open decision from the Agora page, written
+//     as decisionAnswered through the core, src/answer.ts)
 //   acta inspect --config <config.ts> --log <log.jsonl> [--tail 10]
 //   acta replay  --config <config.ts> --log <log.jsonl> [--to <version>]
 //   acta serve   --config <config.ts> --log <log.jsonl> --seat <seat>
@@ -55,7 +58,8 @@ import {
 import { renderAgoraHtml } from "./agora-page.ts";
 import { caminhosPage } from "./caminhos-page.ts";
 import { epicosPage } from "./epicos-page.ts";
-import { serveLog } from "./serve.ts";
+import { serveLog, type WriteRoute } from "./serve.ts";
+import { ANSWER_PATH, answerRoute, answerUnfitness } from "./answer.ts";
 
 function arg(flag: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -130,6 +134,21 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
   }
   if (process.argv.includes("--serve")) {
     const port = Number(arg("--port") ?? "8932");
+    // The answer endpoint mounts only with --config, on this
+    // loopback serve form; no other serve form gains it.
+    const answerConfigPath = arg("--config");
+    let writes: Record<string, WriteRoute> | undefined;
+    let answerPath: string | null = null;
+    if (answerConfigPath) {
+      const answerConfig = await loadConfig(answerConfigPath);
+      const unfit = answerUnfitness(answerConfig);
+      if (unfit) {
+        console.error(`acta explore: the answer endpoint cannot mount: ${unfit}`);
+        process.exit(2);
+      }
+      writes = { [ANSWER_PATH]: answerRoute(answerConfig) };
+      answerPath = ANSWER_PATH;
+    }
     let surfaceStamp = "";
     serveLog(
       target,
@@ -146,7 +165,7 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
       {
         "/agora": (logPath) => {
           const records = new Log(logPath).readAll();
-          return { html: renderAgoraHtml(logPath, records), entries: records.length };
+          return { html: renderAgoraHtml(logPath, records, { answerPath }), entries: records.length };
         },
         // The trails reading: caminhos.json beside the log, read
         // fresh per request, not the fold (src/caminhos-page.ts).
@@ -155,8 +174,10 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
         // per request, not the fold (src/epicos-page.ts).
         "/epicos": epicosPage,
       },
+      { writes },
     );
     console.log(`acta explore serving ${target} at http://127.0.0.1:${port}/`);
+    if (answerPath) console.log(`acta explore answering decisions at POST http://127.0.0.1:${port}${answerPath}`);
     // The server holds the process open from here; park the
     // module so the config gate below never runs for this form.
     await new Promise<never>(() => {});
@@ -177,7 +198,7 @@ const configPath = arg("--config");
 const logPath = arg("--log");
 if (!command || !configPath || !logPath) {
   console.error(
-    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N]]",
+    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N] [--config <config.ts>]]",
   );
   process.exit(2);
 }
