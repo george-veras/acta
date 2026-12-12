@@ -1,6 +1,7 @@
 import type { LogRecord } from "./log.ts";
 import { CHECKPOINTS_CSS, CHECKPOINTS_SCRIPT } from "./checkpoints-view.ts";
 import { SUCCESSORS_CSS, SUCCESSORS_SCRIPT } from "./successors-view.ts";
+import { DECISIONS_CSS, DECISIONS_SCRIPT } from "./decisions-view.ts";
 
 // The Agora page markup: one self-contained page whose script
 // derives the board from the records it embeds (the mirror of
@@ -16,7 +17,7 @@ function esc(value: string): string {
     .replaceAll('"', "&quot;");
 }
 
-const AGORA_SCRIPT = `${CHECKPOINTS_SCRIPT}${SUCCESSORS_SCRIPT}
+const AGORA_SCRIPT = `${CHECKPOINTS_SCRIPT}${SUCCESSORS_SCRIPT}${DECISIONS_SCRIPT}
 function asRecord(payload) {
   return typeof payload === "object" && payload !== null ? payload : null;
 }
@@ -28,6 +29,7 @@ function subjectOf(payload) {
   if (typeof record.task === "string") return record.task;
   if (typeof record.front === "string") return record.front;
   if (typeof record.wait === "string") return record.wait;
+  if (typeof record.decision === "string") return record.decision;
   return null;
 }
 function actorOf(payload) {
@@ -117,6 +119,7 @@ function board(records) {
   }
   return {
     entries: records.length,
+    decisions: standingDecisions(records),
     waits: [...waits.values()].sort((a, b) => a.since.localeCompare(b.since) || a.declaredSeq - b.declaredSeq),
     sessions: [...sessions.values()].sort((a, b) => b.version - a.version),
     tasks: [...tasks.values()].sort((a, b) => b.declaredVersion - a.declaredVersion),
@@ -143,6 +146,7 @@ function render(current) {
         + ' <span class="meta">declared at version ' + task.declaredVersion + "</span></div>",
       ).join("")
     : '<p class="empty">no work stands open in the fold.</p>';
+  document.getElementById("agora-decisions").innerHTML = decisionsBlockHtml(current.decisions);
   document.getElementById("agora-waits").innerHTML = current.waits.length
     ? current.waits.map((wait) =>
         '<div class="row">' + chip(wait.kind, "live") + " <strong>" + escapeHtml(wait.wait) + "</strong>"
@@ -263,7 +267,7 @@ export function renderAgoraHtml(logPath: string, records: LogRecord[]): string {
   .chip.bad { background: #f6e0e0; }
   .chip.hit { background: #e8e8da; }
   .empty { color: #555; }
-${CHECKPOINTS_CSS}${SUCCESSORS_CSS}</style>
+${CHECKPOINTS_CSS}${SUCCESSORS_CSS}${DECISIONS_CSS}</style>
 </head>
 <body>
 <h1>acta agora</h1>
@@ -271,6 +275,7 @@ ${CHECKPOINTS_CSS}${SUCCESSORS_CSS}</style>
 <p class="meta" id="entries-line"></p>
 <p class="meta" id="live-line">live: connecting…</p>
 <section class="panel"><h2>Agora: work standing open</h2><div id="agora-now"></div></section>
+<section class="panel"><h2>Decisions</h2><div id="agora-decisions"></div></section>
 <section class="panel"><h2>Waits</h2><div id="agora-waits"></div></section>
 <section class="panel"><h2>Successors</h2><div id="agora-successors"></div></section>
 <section class="panel"><h2>Work</h2><div id="agora-tasks"></div></section>
