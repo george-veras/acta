@@ -5,7 +5,9 @@ import { subjectOfPayload } from "./explore.ts";
 // Where the explorer visits the log point by point, the Agora
 // reads the fold as a board: what work stands declared, what
 // landed, which sessions verified, and the acts each front
-// accumulated, checkpoints and actors included. It shows only
+// accumulated, checkpoints and actors included, and the waits
+// standing open (external gates and human bottlenecks, each with
+// its kind, its age basis and its unlock). It shows only
 // what the fold proves; a class the log does not prove does
 // not appear, it becomes a transition first.
 //
@@ -46,8 +48,22 @@ export interface AgoraFront {
   lastVersion: number;
 }
 
+// An open wait as the board shows it. `since` is the age basis:
+// the declared since when the wait carries one, otherwise the
+// instant its declaration committed; `sinceBasis` says which.
+export interface AgoraWait {
+  wait: string;
+  kind: string;
+  since: string;
+  sinceBasis: "since" | "declaredAt";
+  expiresAt: string | null;
+  unlock: string | null;
+  declaredSeq: number;
+}
+
 export interface AgoraBoard {
   entries: number;
+  waits: AgoraWait[];
   sessions: AgoraSession[];
   tasks: AgoraTask[];
   fronts: AgoraFront[];
@@ -71,6 +87,7 @@ export function agoraBoard(records: LogRecord[]): AgoraBoard {
   const tasks = new Map<string, AgoraTask>();
   const fronts = new Map<string, AgoraFront>();
   const workerByTask = new Map<string, string>();
+  const waits = new Map<string, AgoraWait>();
 
   const frontOf = (name: string): AgoraFront => {
     let front = fronts.get(name);
@@ -102,6 +119,21 @@ export function agoraBoard(records: LogRecord[]): AgoraBoard {
       const front = frontOf(payload.front);
       if (typeof payload.pr === "number") front.landedPr = payload.pr;
       front.lastVersion = record.version;
+    }
+    if (record.slice === "waits" && typeof payload.wait === "string") {
+      if (record.transition === "waitDeclared") {
+        const since = typeof payload.since === "string" && payload.since ? payload.since : null;
+        waits.set(payload.wait, {
+          wait: payload.wait,
+          kind: typeof payload.kind === "string" ? payload.kind : "wait",
+          since: since ?? record.at,
+          sinceBasis: since ? "since" : "declaredAt",
+          expiresAt: typeof payload.expiresAt === "string" ? payload.expiresAt : null,
+          unlock: typeof payload.unlock === "string" ? payload.unlock : null,
+          declaredSeq: record.seq,
+        });
+      }
+      if (record.transition === "waitResolved") waits.delete(payload.wait);
     }
     if (record.slice === "work") {
       if (record.transition === "workDeclared" && typeof payload.task === "string") {
@@ -149,6 +181,10 @@ export function agoraBoard(records: LogRecord[]): AgoraBoard {
 
   return {
     entries: records.length,
+    // Oldest standing wait first.
+    waits: [...waits.values()].sort(
+      (a, b) => a.since.localeCompare(b.since) || a.declaredSeq - b.declaredSeq,
+    ),
     sessions: [...sessions.values()].sort((a, b) => b.version - a.version),
     tasks: [...tasks.values()].sort((a, b) => b.declaredVersion - a.declaredVersion),
     fronts: [...fronts.values()].sort((a, b) => b.lastVersion - a.lastVersion),

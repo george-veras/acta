@@ -8,7 +8,21 @@ export type Guard = (sliceValue: unknown, payload: unknown) => true | string;
 // receives the current slice value and the payload, and returns the
 // next slice value. The SPEC sketch declares name, slice, seats and
 // input; S1 names the missing piece, the reducer, as `apply`.
-export type Apply = (sliceValue: unknown, payload: unknown) => unknown;
+//
+// The third argument is the record's own stamp: the seq, version,
+// instant and seat of the entry being folded. It is a fact of the
+// record, identical at commit time and on every replay, so an apply
+// that copies it into the slice (a wait's declaredSeq and
+// declaredAt) stays pure over the log. An apply that ignores it is
+// unchanged.
+export interface ApplyMeta {
+  seq: number;
+  version: number;
+  at: string;
+  seat: string;
+}
+
+export type Apply = (sliceValue: unknown, payload: unknown, meta: ApplyMeta) => unknown;
 
 export interface SliceDecl {
   schema: Schema;

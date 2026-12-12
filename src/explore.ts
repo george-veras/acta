@@ -67,6 +67,7 @@ export function subjectOfPayload(payload: unknown): string | null {
   if (typeof record.deadline === "string") return record.deadline;
   if (typeof record.task === "string") return record.task;
   if (typeof record.front === "string") return record.front;
+  if (typeof record.wait === "string") return record.wait;
   return null;
 }
 
@@ -543,6 +544,7 @@ function subjectOf(payload) {
   if (typeof record.deadline === "string") return record.deadline;
   if (typeof record.task === "string") return record.task;
   if (typeof record.front === "string") return record.front;
+  if (typeof record.wait === "string") return record.wait;
   return null;
 }
 let workerByTaskCache = null;

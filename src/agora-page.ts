@@ -25,6 +25,7 @@ function subjectOf(payload) {
   if (typeof record.deadline === "string") return record.deadline;
   if (typeof record.task === "string") return record.task;
   if (typeof record.front === "string") return record.front;
+  if (typeof record.wait === "string") return record.wait;
   return null;
 }
 function actorOf(payload) {
@@ -38,6 +39,7 @@ function board(records) {
   const tasks = new Map();
   const fronts = new Map();
   const workerByTask = new Map();
+  const waits = new Map();
   const frontOf = (name) => {
     let front = fronts.get(name);
     if (!front) {
@@ -64,6 +66,21 @@ function board(records) {
       const front = frontOf(payload.front);
       if (typeof payload.pr === "number") front.landedPr = payload.pr;
       front.lastVersion = record.version;
+    }
+    if (record.slice === "waits" && typeof payload.wait === "string") {
+      if (record.transition === "waitDeclared") {
+        const since = typeof payload.since === "string" && payload.since ? payload.since : null;
+        waits.set(payload.wait, {
+          wait: payload.wait,
+          kind: typeof payload.kind === "string" ? payload.kind : "wait",
+          since: since || record.at,
+          sinceBasis: since ? "since" : "declaredAt",
+          expiresAt: typeof payload.expiresAt === "string" ? payload.expiresAt : null,
+          unlock: typeof payload.unlock === "string" ? payload.unlock : null,
+          declaredSeq: record.seq,
+        });
+      }
+      if (record.transition === "waitResolved") waits.delete(payload.wait);
     }
     if (record.slice === "work") {
       if (record.transition === "workDeclared" && typeof payload.task === "string") {
@@ -96,6 +113,7 @@ function board(records) {
   }
   return {
     entries: records.length,
+    waits: [...waits.values()].sort((a, b) => a.since.localeCompare(b.since) || a.declaredSeq - b.declaredSeq),
     sessions: [...sessions.values()].sort((a, b) => b.version - a.version),
     tasks: [...tasks.values()].sort((a, b) => b.declaredVersion - a.declaredVersion),
     fronts: [...fronts.values()].sort((a, b) => b.lastVersion - a.lastVersion),
@@ -119,6 +137,15 @@ function render(current) {
         + ' <span class="meta">declared at version ' + task.declaredVersion + "</span></div>",
       ).join("")
     : '<p class="empty">no work stands open in the fold.</p>';
+  document.getElementById("agora-waits").innerHTML = current.waits.length
+    ? current.waits.map((wait) =>
+        '<div class="row">' + chip(wait.kind, "live") + " <strong>" + escapeHtml(wait.wait) + "</strong>"
+        + ' <span class="meta">' + (wait.sinceBasis === "since" ? "since " : "declared ") + escapeHtml(wait.since) + "</span>"
+        + (wait.expiresAt ? ' <span class="meta">expires ' + escapeHtml(wait.expiresAt) + "</span>" : "")
+        + (wait.unlock ? '<div class="meta">unlock: ' + escapeHtml(wait.unlock) + "</div>" : "")
+        + "</div>",
+      ).join("")
+    : '<p class="empty">no waits stand open in the fold.</p>';
   document.getElementById("agora-tasks").innerHTML = current.tasks.length
     ? current.tasks.map((task) =>
         '<div class="row">' + chip(task.status, task.status === "open" ? "live" : "ok") + " <strong>"
@@ -235,6 +262,7 @@ export function renderAgoraHtml(logPath: string, records: LogRecord[]): string {
 <p class="meta" id="entries-line"></p>
 <p class="meta" id="live-line">live: connecting…</p>
 <section class="panel"><h2>Agora: work standing open</h2><div id="agora-now"></div></section>
+<section class="panel"><h2>Waits</h2><div id="agora-waits"></div></section>
 <section class="panel"><h2>Work</h2><div id="agora-tasks"></div></section>
 <section class="panel"><h2>Fronts</h2><div id="agora-fronts"></div></section>
 <section class="panel"><h2>Sessions</h2><div id="agora-sessions"></div></section>
