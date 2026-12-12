@@ -1,5 +1,6 @@
 import type { LogRecord } from "./log.ts";
 import { CHECKPOINTS_CSS, CHECKPOINTS_SCRIPT } from "./checkpoints-view.ts";
+import { SUCCESSORS_CSS, SUCCESSORS_SCRIPT } from "./successors-view.ts";
 
 // The Agora page markup: one self-contained page whose script
 // derives the board from the records it embeds (the mirror of
@@ -15,7 +16,7 @@ function esc(value: string): string {
     .replaceAll('"', "&quot;");
 }
 
-const AGORA_SCRIPT = `${CHECKPOINTS_SCRIPT}
+const AGORA_SCRIPT = `${CHECKPOINTS_SCRIPT}${SUCCESSORS_SCRIPT}
 function asRecord(payload) {
   return typeof payload === "object" && payload !== null ? payload : null;
 }
@@ -121,6 +122,7 @@ function board(records) {
     tasks: [...tasks.values()].sort((a, b) => b.declaredVersion - a.declaredVersion),
     fronts: [...fronts.values()].sort((a, b) => b.lastVersion - a.lastVersion),
     declared: sessionCheckpoints(records),
+    successors: standingSuccessors(records),
   };
 }
 function escapeHtml(text) {
@@ -150,6 +152,7 @@ function render(current) {
         + "</div>",
       ).join("")
     : '<p class="empty">no waits stand open in the fold.</p>';
+  document.getElementById("agora-successors").innerHTML = successorsBlockHtml(current.successors, Date.now());
   document.getElementById("agora-tasks").innerHTML = current.tasks.length
     ? current.tasks.map((task) =>
         '<div class="row">' + chip(task.status, task.status === "open" ? "live" : "ok") + " <strong>"
@@ -260,7 +263,7 @@ export function renderAgoraHtml(logPath: string, records: LogRecord[]): string {
   .chip.bad { background: #f6e0e0; }
   .chip.hit { background: #e8e8da; }
   .empty { color: #555; }
-${CHECKPOINTS_CSS}</style>
+${CHECKPOINTS_CSS}${SUCCESSORS_CSS}</style>
 </head>
 <body>
 <h1>acta agora</h1>
@@ -269,6 +272,7 @@ ${CHECKPOINTS_CSS}</style>
 <p class="meta" id="live-line">live: connecting…</p>
 <section class="panel"><h2>Agora: work standing open</h2><div id="agora-now"></div></section>
 <section class="panel"><h2>Waits</h2><div id="agora-waits"></div></section>
+<section class="panel"><h2>Successors</h2><div id="agora-successors"></div></section>
 <section class="panel"><h2>Work</h2><div id="agora-tasks"></div></section>
 <section class="panel"><h2>Fronts</h2><div id="agora-fronts"></div></section>
 <section class="panel"><h2>Sessions</h2><div id="agora-sessions"></div></section>

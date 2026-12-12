@@ -1,6 +1,7 @@
 import type { LogRecord } from "./log.ts";
 import { subjectOfPayload } from "./explore.ts";
 import { sessionCheckpoints, type SessionCheckpointsView } from "./checkpoints-view.ts";
+import { standingSuccessors, type StandingSuccessor } from "./successors-view.ts";
 
 // The Agora page: the reference client of the state contract.
 // Where the explorer visits the log point by point, the Agora
@@ -8,7 +9,9 @@ import { sessionCheckpoints, type SessionCheckpointsView } from "./checkpoints-v
 // landed, which sessions verified, and the acts each front
 // accumulated, checkpoints and actors included, and the waits
 // standing open (external gates and human bottlenecks, each with
-// its kind, its age basis and its unlock). It shows only
+// its kind, its age basis and its unlock), and the successor
+// obligations standing open (each landing's successor not yet
+// converted or discharged, with its age). It shows only
 // what the fold proves; a class the log does not prove does
 // not appear, it becomes a transition first.
 //
@@ -71,6 +74,9 @@ export interface AgoraBoard {
   // Every declared session's checkpoints, declared against hit,
   // from the shared derivation in checkpoints-view.ts.
   declared: SessionCheckpointsView[];
+  // The standing successor obligations (open and missed), oldest
+  // first, from the shared derivation in successors-view.ts.
+  successors: StandingSuccessor[];
 }
 
 function asRecord(payload: unknown): Record<string, unknown> | null {
@@ -198,5 +204,6 @@ export function agoraBoard(records: LogRecord[]): AgoraBoard {
     tasks: [...tasks.values()].sort((a, b) => b.declaredVersion - a.declaredVersion),
     fronts: [...fronts.values()].sort((a, b) => b.lastVersion - a.lastVersion),
     declared: sessionCheckpoints(records),
+    successors: standingSuccessors(records),
   };
 }
