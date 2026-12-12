@@ -1,0 +1,236 @@
+// The live clock of the two reading surfaces, the explorer and the
+// Agora page, in their serve form. It exists because a live page
+// went quiet without saying so: on 2026-12-12 both pages sat on a
+// stale fold while their live line still read "live: streaming".
+// The reproduction found why. The page knew no notion of silence:
+// the stream announced nothing on a still log, the poll fallback
+// started only when the stream reached CLOSED (a state a browser's
+// EventSource never reaches on a network failure, it retries in
+// CONNECTING forever), and the live line was written only when a
+// message arrived. A stream that stayed open but stopped carrying
+// pushes (the server's file watcher lost to a log replaced at its
+// path, or a stalled process) froze the page for good, and the
+// line kept claiming the present.
+//
+// The clock makes silence measurable. The server sends a ping on
+// the events stream every HEARTBEAT_MS (src/serve.ts), the page
+// records the instant of every envelope it receives (a change, a
+// ping, or a refetch of its own page), and a watchdog ticking on
+// the same cadence reads the silence against STALE_AFTER_MS, three
+// missed heartbeats. Past it the page reads stale on its face; the
+// stream, silent past the same threshold, is closed and reopened;
+// and every tick refetches the page as the floor under the stream,
+// so a deaf stream can delay an update by one tick at most.
+//
+// One derivation, two forms, in the checkpoints-view discipline:
+// liveReading below is the typed form, and LIVE_CLOCK_SCRIPT
+// carries its mirror together with the machinery (the stream, the
+// ping, the watchdog, the poll floor, the foreground refetch, the
+// surface stamp reload and the seal) as the one script text both
+// pages embed verbatim. test/live-clock.test.ts pins the mirror
+// against the typed form on fixtures and drives the machinery
+// under a DOM harness.
+
+// The one cadence: the server's ping, the page's watchdog tick and
+// its poll floor. George's stated expectation is five seconds.
+export const HEARTBEAT_MS = 5000;
+
+// Three missed heartbeats.
+export const STALE_AFTER_MS = 3 * HEARTBEAT_MS;
+
+export interface LiveClockInput {
+  // The current instant, epoch milliseconds.
+  now: number;
+  // The last envelope off the stream, a change or a ping.
+  lastStreamAt: number | null;
+  // When the current stream was opened or last reopened.
+  streamOpenedAt: number | null;
+  // The last successful refetch of the page (the page load counts:
+  // a served page is a fresh read of the log).
+  lastPollAt: number | null;
+  // A newer page code is waiting for the reader to return to the top.
+  surfacePending: boolean;
+  heartbeatMs: number;
+  staleAfterMs: number;
+}
+
+export interface LiveReading {
+  state: "live" | "stale";
+  // Which channel is carrying the page while it is live.
+  mode: "streaming" | "polling" | null;
+  lastUpdateAt: number | null;
+  silenceMs: number | null;
+  // The stream has been silent past the threshold since it last
+  // spoke or was last opened: close it and open a fresh one.
+  reopenStream: boolean;
+  seal: string;
+}
+
+export const PENDING_NOTE =
+  " · a newer page is available and refreshes when you return to the top";
+
+export function liveReading(input: LiveClockInput): LiveReading {
+  const arrivals = [input.lastStreamAt, input.lastPollAt].filter(
+    (at): at is number => typeof at === "number",
+  );
+  const lastUpdateAt = arrivals.length ? Math.max(...arrivals) : null;
+  const silenceMs = lastUpdateAt === null ? null : Math.max(0, input.now - lastUpdateAt);
+  const live = silenceMs !== null && silenceMs < input.staleAfterMs;
+  const streamFresh =
+    input.lastStreamAt !== null && input.now - input.lastStreamAt < input.staleAfterMs;
+  const streamClocks = [input.lastStreamAt, input.streamOpenedAt].filter(
+    (at): at is number => typeof at === "number",
+  );
+  const streamSince = streamClocks.length ? Math.max(...streamClocks) : null;
+  const reopenStream = streamSince === null || input.now - streamSince >= input.staleAfterMs;
+  const mode = live ? (streamFresh ? "streaming" : "polling") : null;
+  const note = input.surfacePending ? PENDING_NOTE : "";
+  let seal: string;
+  if (lastUpdateAt === null || silenceMs === null) {
+    seal = "stale: no word from the server yet; refetching and reconnecting" + note;
+  } else {
+    const seconds = Math.floor(silenceMs / 1000);
+    const instant = new Date(lastUpdateAt).toISOString();
+    seal = live
+      ? "live: " + mode + ", last update " + seconds + "s ago (" + instant + ")" + note
+      : "stale: no word from the server for " + seconds + "s, last update " + instant +
+        "; refetching and reconnecting" + note;
+  }
+  return { state: live ? "live" : "stale", mode, lastUpdateAt, silenceMs, reopenStream, seal };
+}
+
+// The script both pages embed. A page calls startLiveClock with
+// four hooks: currentRecords() returns the records it renders,
+// accept(fresh) renders a new set, atTop() says whether the reader
+// sits at the top (the only place a code reload may happen), and
+// beforeReload() lets the page keep its place across the reload.
+// Acceptance is change-only (a fresh set equal in length and last
+// version is ignored), so an idle page does no DOM work.
+export const LIVE_CLOCK_SCRIPT = `const LIVE_HEARTBEAT_MS = ${HEARTBEAT_MS};
+const LIVE_STALE_AFTER_MS = ${STALE_AFTER_MS};
+const LIVE_PENDING_NOTE = ${JSON.stringify(PENDING_NOTE)};
+function liveReading(input) {
+  const arrivals = [input.lastStreamAt, input.lastPollAt].filter((at) => typeof at === "number");
+  const lastUpdateAt = arrivals.length ? Math.max(...arrivals) : null;
+  const silenceMs = lastUpdateAt === null ? null : Math.max(0, input.now - lastUpdateAt);
+  const live = silenceMs !== null && silenceMs < input.staleAfterMs;
+  const streamFresh = input.lastStreamAt !== null && input.now - input.lastStreamAt < input.staleAfterMs;
+  const streamClocks = [input.lastStreamAt, input.streamOpenedAt].filter((at) => typeof at === "number");
+  const streamSince = streamClocks.length ? Math.max(...streamClocks) : null;
+  const reopenStream = streamSince === null || input.now - streamSince >= input.staleAfterMs;
+  const mode = live ? (streamFresh ? "streaming" : "polling") : null;
+  const note = input.surfacePending ? LIVE_PENDING_NOTE : "";
+  let seal;
+  if (lastUpdateAt === null || silenceMs === null) {
+    seal = "stale: no word from the server yet; refetching and reconnecting" + note;
+  } else {
+    const seconds = Math.floor(silenceMs / 1000);
+    const instant = new Date(lastUpdateAt).toISOString();
+    seal = live
+      ? "live: " + mode + ", last update " + seconds + "s ago (" + instant + ")" + note
+      : "stale: no word from the server for " + seconds + "s, last update " + instant
+        + "; refetching and reconnecting" + note;
+  }
+  return { state: live ? "live" : "stale", mode, lastUpdateAt, silenceMs, reopenStream, seal };
+}
+function startLiveClock(hooks) {
+  const sealEl = document.getElementById("live-line");
+  const clock = { lastStreamAt: null, streamOpenedAt: null, lastPollAt: Date.now(), surfacePending: false };
+  let source = null;
+  let fetching = false;
+  function readClock() {
+    return liveReading({
+      now: Date.now(),
+      lastStreamAt: clock.lastStreamAt,
+      streamOpenedAt: clock.streamOpenedAt,
+      lastPollAt: clock.lastPollAt,
+      surfacePending: clock.surfacePending,
+      heartbeatMs: LIVE_HEARTBEAT_MS,
+      staleAfterMs: LIVE_STALE_AFTER_MS,
+    });
+  }
+  function renderSeal() {
+    const reading = readClock();
+    if (sealEl) sealEl.textContent = reading.seal;
+    return reading;
+  }
+  function noteSurface(freshSurface) {
+    const meta = document.querySelector('meta[name="acta-surface"]');
+    const ownSurface = meta ? meta.content : null;
+    if (freshSurface && ownSurface && freshSurface !== ownSurface) clock.surfacePending = true;
+    if (clock.surfacePending && hooks.atTop()) {
+      hooks.beforeReload();
+      location.reload();
+      return true;
+    }
+    return false;
+  }
+  function offer(fresh) {
+    if (!Array.isArray(fresh)) return;
+    const current = hooks.currentRecords();
+    const lastVersion = current.length ? current[current.length - 1].version : 0;
+    const freshVersion = fresh.length ? fresh[fresh.length - 1].version : 0;
+    if (fresh.length === current.length && freshVersion === lastVersion) return;
+    hooks.accept(fresh);
+  }
+  async function refetch() {
+    if (fetching) return;
+    fetching = true;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), LIVE_HEARTBEAT_MS);
+    try {
+      const response = await fetch(location.href, { cache: "no-store", signal: controller.signal });
+      if (!response.ok) return;
+      const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+      const dataEl = doc.getElementById("acta-data");
+      if (!dataEl) return;
+      const fresh = JSON.parse(dataEl.textContent).records;
+      clock.lastPollAt = Date.now();
+      const meta = doc.querySelector('meta[name="acta-surface"]');
+      if (noteSurface(meta ? meta.content : null)) return;
+      offer(fresh);
+    } catch {
+      return;
+    } finally {
+      clearTimeout(timer);
+      fetching = false;
+      renderSeal();
+    }
+  }
+  function openStream() {
+    if (source) source.close();
+    source = null;
+    clock.streamOpenedAt = Date.now();
+    try {
+      source = new EventSource("/events");
+    } catch {
+      return;
+    }
+    source.onmessage = (event) => {
+      let envelope;
+      try { envelope = JSON.parse(event.data); } catch { return; }
+      clock.lastStreamAt = Date.now();
+      offer(envelope.records);
+      renderSeal();
+    };
+    source.addEventListener("ping", (event) => {
+      clock.lastStreamAt = Date.now();
+      let ping = null;
+      try { ping = JSON.parse(event.data); } catch { ping = null; }
+      if (ping && typeof ping.entries === "number" && ping.entries !== hooks.currentRecords().length) refetch();
+      renderSeal();
+    });
+  }
+  function tick() {
+    const reading = renderSeal();
+    if (reading.reopenStream) openStream();
+    refetch();
+  }
+  openStream();
+  renderSeal();
+  setInterval(tick, LIVE_HEARTBEAT_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") tick();
+  });
+}
+`;

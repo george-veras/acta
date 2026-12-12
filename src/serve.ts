@@ -1,5 +1,6 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { existsSync, watch, type FSWatcher } from "node:fs";
+import { HEARTBEAT_MS } from "./live-clock.ts";
 
 // The live reading surface: a small HTTP server over one log,
 // node:http only, bound to localhost. It holds no state of its
@@ -28,6 +29,16 @@ import { existsSync, watch, type FSWatcher } from "node:fs";
 // state and folds nothing itself. Without a state folder the
 // two routes are 404, like any other path.
 //
+// The heartbeat: while any client holds the events stream, the
+// server sends every client a ping on a fixed cadence
+// (HEARTBEAT_MS, src/live-clock.ts), log changed or not, as a
+// named event ("event: ping") carrying the serving instant and
+// the log's current entry count. A change still pushes at once,
+// as an unnamed message in the envelope above, untouched, so a
+// client that ignores named events reads the stream it read
+// before. The ping is what lets a page tell a still log from a
+// dead stream.
+//
 // A log missing at request time is a 500 with a plain message,
 // never a crash: the server stays up, and the next request
 // after the log returns answers normally. Any other path is
@@ -54,6 +65,11 @@ function plain(response: ServerResponse, status: number, body: string): void {
 
 export type EventsExtra = (logPath: string) => Record<string, unknown>;
 
+export interface ServeOptions {
+  // The ping cadence on the events stream; the tests shorten it.
+  heartbeatMs?: number;
+}
+
 export function serveLog(
   logPath: string,
   render: LogRenderer,
@@ -61,7 +77,9 @@ export function serveLog(
   foldState?: LogStateFolder,
   eventsExtra?: EventsExtra,
   pages?: Record<string, LogRenderer>,
+  options?: ServeOptions,
 ): Server {
+  const heartbeatMs = options?.heartbeatMs ?? HEARTBEAT_MS;
   const foldEnvelope = (): { entries: number; body: string } => {
     const folded = foldState!(logPath);
     return {
@@ -80,6 +98,7 @@ export function serveLog(
   const lastSentEntries = new Map<ServerResponse, number>();
   let watcher: FSWatcher | null = null;
   let debounce: NodeJS.Timeout | null = null;
+  let heartbeat: NodeJS.Timeout | null = null;
 
   const pushToClients = (): void => {
     let folded: { entries: number; body: string };
@@ -93,6 +112,23 @@ export function serveLog(
       lastSentEntries.set(client, folded.entries);
       client.write(`data: ${folded.body}\n\n`);
     }
+  };
+
+  const pingClients = (): void => {
+    let entries: number | null = null;
+    try {
+      entries = foldState!(logPath).entries;
+    } catch {
+      entries = null;
+    }
+    const body = JSON.stringify({ ping: true, servedAt: new Date().toISOString(), entries });
+    for (const client of eventClients) client.write(`event: ping\ndata: ${body}\n\n`);
+  };
+
+  const ensureHeartbeat = (): void => {
+    if (heartbeat) return;
+    heartbeat = setInterval(pingClients, heartbeatMs);
+    heartbeat.unref();
   };
 
   const ensureWatcher = (): void => {
@@ -110,6 +146,10 @@ export function serveLog(
     if (eventClients.size === 0 && watcher) {
       watcher.close();
       watcher = null;
+    }
+    if (eventClients.size === 0 && heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = null;
     }
   };
 
@@ -145,6 +185,7 @@ export function serveLog(
       eventClients.add(response);
       lastSentEntries.set(response, folded.entries);
       ensureWatcher();
+      ensureHeartbeat();
       request.on("close", () => dropClient(response));
       return;
     }

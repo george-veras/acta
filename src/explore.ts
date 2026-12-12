@@ -1,4 +1,5 @@
 import { CHECKPOINTS_CSS, CHECKPOINTS_SCRIPT } from "./checkpoints-view.ts";
+import { LIVE_CLOCK_SCRIPT } from "./live-clock.ts";
 import { createHash } from "node:crypto";
 import { Log, type LogRecord } from "./log.ts";
 
@@ -280,8 +281,8 @@ function staticFragments(): ExploreFragments {
 function liveFragments(stamp: string, data: string): ExploreFragments {
   return {
     liveLine:
-      `<p class="meta" id="live-line">live: polling every 3s, ` +
-      `last refreshed ${stamp}</p>\n`,
+      `<p class="meta" id="live-line">live: connecting, ` +
+      `page served ${stamp}</p>\n`,
     actaData: `<script type="application/json" id="acta-data">${data}</script>\n`,
     recordsDecl: "let",
     entriesBuild: `function buildEntries() {
@@ -323,31 +324,11 @@ buildEntries();`,
 // the top resumes the follow on the next poll. The fold
 // snapshots are keyed to the records they folded, so an
 // accepted new fold clears and re-seeds them.
-const POLL_MS = 3000;
 const FOLLOW_TOP_PX = 4;
-let surfacePending = false;
-const liveLineEl = document.getElementById("live-line");
 function selectedButton() {
   return [...entriesEl.children].find(
     (button) => Number(button.dataset.point) === selected,
   );
-}
-function noteSurface(freshSurface) {
-  const ownSurface = document.querySelector('meta[name="acta-surface"]')?.content;
-  if (freshSurface && ownSurface && freshSurface !== ownSurface) {
-    surfacePending = true;
-  }
-  if (surfacePending && entriesEl.scrollTop <= FOLLOW_TOP_PX) {
-    location.hash = "point-" + selected;
-    location.reload();
-    return true;
-  }
-  return false;
-}
-function pendingNote() {
-  return surfacePending
-    ? " · a newer page is available and refreshes when you return to the top"
-    : "";
 }
 function acceptFresh(fresh) {
   const lastVersion = records.length ? records[records.length - 1].version : 0;
@@ -371,55 +352,15 @@ function acceptFresh(fresh) {
     }
   }
 }
-async function pollLive() {
-  let fresh;
-  let doc;
-  try {
-    const response = await fetch(window.location.href, { cache: "no-store" });
-    if (!response.ok) return;
-    doc = new DOMParser().parseFromString(await response.text(), "text/html");
-    const el = doc.getElementById("acta-data");
-    if (!el) return;
-    fresh = JSON.parse(el.textContent).records;
-  } catch {
-    return;
-  }
-  if (liveLineEl) {
-    liveLineEl.textContent =
-      "live: polling every 3s, last refreshed " + new Date().toISOString()
-      + pendingNote();
-  }
-  if (noteSurface(doc.querySelector('meta[name="acta-surface"]')?.content)) return;
-  acceptFresh(fresh);
-}
-let pollingStarted = false;
-function startPolling() {
-  if (pollingStarted) return;
-  pollingStarted = true;
-  setInterval(pollLive, POLL_MS);
-}
-try {
-  const source = new EventSource("/events");
-  source.onmessage = (event) => {
-    let envelope;
-    try {
-      envelope = JSON.parse(event.data);
-    } catch {
-      return;
-    }
-    if (liveLineEl) {
-      liveLineEl.textContent =
-        "live: streaming, last event " + new Date().toISOString() + pendingNote();
-    }
-    if (noteSurface(envelope.surface)) return;
-    if (Array.isArray(envelope.records)) acceptFresh(envelope.records);
-  };
-  source.onerror = () => {
-    if (source.readyState === EventSource.CLOSED) startPolling();
-  };
-} catch {
-  startPolling();
-}
+// The stream, the poll floor, the watchdog, the seal and the
+// surface stamp reload are the shared live clock (src/live-clock.ts),
+// the same text the Agora page embeds.
+${LIVE_CLOCK_SCRIPT}startLiveClock({
+  currentRecords: () => records,
+  accept: acceptFresh,
+  atTop: () => entriesEl.scrollTop <= FOLLOW_TOP_PX,
+  beforeReload: () => { location.hash = "point-" + selected; },
+});
 `,
   };
 }
@@ -448,7 +389,7 @@ export function surfaceStampOfPage(
   let normalized = html.split(data).join("DATA");
   normalized = normalized.split(escapedLogPath).join("LOGPATH");
   normalized = normalized.replace(/entries: \d+\./, "entries: N.");
-  normalized = normalized.replace(/last refreshed [^<"]+/, "last refreshed STAMP");
+  normalized = normalized.replace(/page served [^<"]+/, "page served STAMP");
   return createHash("sha256").update(normalized).digest("hex").slice(0, 16);
 }
 

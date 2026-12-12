@@ -164,13 +164,13 @@ test("the live page carries the feed: newest first, pollable data, the follow ru
   // never off its place in the list.
   assert.ok(page.includes("button.dataset.point = String(index + 1)"));
   assert.ok(page.includes("Number(button.dataset.point) === selected"));
-  // The poll cadence and the follow threshold are in the page.
-  assert.ok(page.includes("const POLL_MS = 3000"));
-  assert.ok(page.includes("setInterval(pollLive, POLL_MS)"));
+  // The one cadence and the follow threshold are in the page.
+  assert.ok(page.includes("const LIVE_HEARTBEAT_MS = 5000"));
+  assert.ok(page.includes("setInterval(tick, LIVE_HEARTBEAT_MS)"));
   assert.ok(page.includes("const FOLLOW_TOP_PX = 4"));
   assert.ok(page.includes("entriesEl.scrollTop <= FOLLOW_TOP_PX"));
   assert.ok(page.includes('id="live-line"'));
-  assert.ok(page.includes("live: polling every 3s, last refreshed"));
+  assert.ok(page.includes("live: connecting, page served"));
   // The records are mutable in the live form: a poll replaces them.
   assert.ok(page.includes("let records = DATA.records"));
 });
@@ -179,7 +179,7 @@ test("the static page carries none of the live machinery and keeps log order", (
   const page = renderExploreHtml("/tmp/operation.jsonl", LOG);
   assert.ok(!page.includes("acta-data"));
   assert.ok(!page.includes("POLL_MS"));
-  assert.ok(!page.includes("pollLive"));
+  assert.ok(!page.includes("startLiveClock"));
   assert.ok(!page.includes("live: polling"));
   assert.ok(!page.includes("dataset.point"));
   assert.ok(!page.includes("buildEntries"));
@@ -314,13 +314,13 @@ test("the live page reloads itself when its code is stale, restoring the reader'
   assert.ok(page.includes("#point-"), "the point is never restored after the reload");
 });
 
-test("the live page streams: it opens the events stream and keeps the poll only as fallback", () => {
+test("the live page streams: it opens the events stream and keeps the poll as the floor under it", () => {
   const page = renderExploreHtml("/tmp/operation.jsonl", WORK_LOG, { live: true });
   assert.ok(page.includes('new EventSource("/events")'), "the page never opens the stream");
   assert.ok(page.includes("function acceptFresh(fresh)"), "the page has no shared fold acceptance");
-  assert.ok(page.includes("function startPolling()"), "the polling fallback is missing");
+  assert.ok(page.includes("function startLiveClock(hooks)"), "the shared live clock is missing");
   assert.ok(page.includes("envelope.records"), "the page ignores the records the envelope carries");
-  assert.ok(page.includes("envelope.surface"), "the page ignores the surface the envelope carries");
+  assert.ok(page.includes("setInterval(tick, LIVE_HEARTBEAT_MS)"), "the poll floor does not run on the cadence");
 });
 
 test("the surface stamp helper reads the same stamp a live page carries", () => {
