@@ -2,13 +2,17 @@ import type { LogRecord } from "./log.ts";
 import { subjectOfPayload } from "./explore.ts";
 import { sessionCheckpoints, type SessionCheckpointsView } from "./checkpoints-view.ts";
 import { standingSuccessors, type StandingSuccessor } from "./successors-view.ts";
+import { standingDecisions, type StandingDecisions } from "./decisions-view.ts";
 
 // The Agora page: the reference client of the state contract.
 // Where the explorer visits the log point by point, the Agora
 // reads the fold as a board: what work stands declared, what
 // landed, which sessions verified, and the acts each front
-// accumulated, checkpoints and actors included, and the waits
-// standing open (external gates and human bottlenecks, each with
+// accumulated, checkpoints and actors included, the decisions
+// standing open or answered awaiting execution (each open one with
+// its question, its suggested option and its age basis, each
+// answered one with the chosen option and the panel's instant),
+// and the waits standing open (external gates and human bottlenecks, each with
 // its kind, its age basis and its unlock), and the successor
 // obligations standing open (each landing's successor not yet
 // converted or discharged, with its age). It shows only
@@ -67,6 +71,9 @@ export interface AgoraWait {
 
 export interface AgoraBoard {
   entries: number;
+  // The decisions standing open and answered awaiting execution,
+  // oldest first, from the shared derivation in decisions-view.ts.
+  decisions: StandingDecisions;
   waits: AgoraWait[];
   sessions: AgoraSession[];
   tasks: AgoraTask[];
@@ -196,6 +203,7 @@ export function agoraBoard(records: LogRecord[]): AgoraBoard {
 
   return {
     entries: records.length,
+    decisions: standingDecisions(records),
     // Oldest standing wait first.
     waits: [...waits.values()].sort(
       (a, b) => a.since.localeCompare(b.since) || a.declaredSeq - b.declaredSeq,

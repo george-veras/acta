@@ -13,7 +13,7 @@ import { Log, type LogRecord } from "./log.ts";
 // The fold is config-free, like the inspector's: it derives
 // what the log proves without the embedder's configuration.
 // A record names its slice; a payload that names a subject
-// (its "session", "deadline", "task" or "front" field) accumulates
+// (its "session", "deadline", "task", "front", "wait" or "decision" field) accumulates
 // under that subject, later fields overwriting earlier ones, and every
 // subject and slice carries the stamp of its last write (the
 // seat, the transition, the version), because in Acta the
@@ -69,6 +69,7 @@ export function subjectOfPayload(payload: unknown): string | null {
   if (typeof record.task === "string") return record.task;
   if (typeof record.front === "string") return record.front;
   if (typeof record.wait === "string") return record.wait;
+  if (typeof record.decision === "string") return record.decision;
   return null;
 }
 
@@ -549,6 +550,7 @@ function subjectOf(payload) {
   if (typeof record.task === "string") return record.task;
   if (typeof record.front === "string") return record.front;
   if (typeof record.wait === "string") return record.wait;
+  if (typeof record.decision === "string") return record.decision;
   return null;
 }
 ${CHECKPOINTS_SCRIPT}
