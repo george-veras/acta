@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { get } from "node:http";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { copyFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -643,6 +644,109 @@ test("an append still pushes its change envelope at once, not at the next ping, 
   } finally {
     controller.abort();
     server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the answer endpoint on the explore serve form: mounted only with --config, its happy path and refusals over HTTP, every other route answering exactly as the serve without it", async () => {
+  const { Acta } = await import("../src/store.ts");
+  const { default: decisionsConfig } = await import("../examples/decisions.ts");
+  const { answerPost, send } = await import("./answer-http.ts");
+  const dir = mkdtempSync(join(tmpdir(), "acta-answer-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  const acta = new Acta(decisionsConfig, { logPath });
+  const options = [{ id: "online", label: "Online" }, { id: "hall", label: "Town hall" }];
+  for (const [transition, payload] of [
+    ["decisionDeclared", { decision: "venue", question: "Where?", options, suggested: "online" }],
+    ["decisionDeclared", { decision: "kept", question: "Kept?", options }],
+    ["decisionAnswered", { decision: "kept", option: "hall", answeredAt: "2026-12-11T10:00:00.000Z" }],
+  ] as const) {
+    assert.ok((await acta.propose("coordinator", transition, payload)).ok);
+  }
+  const cwd = new URL("..", import.meta.url).pathname;
+  const spawnServe = (port: number, extra: string[]): ChildProcess =>
+    spawn(process.execPath, ["src/cli.ts", "explore", logPath, "--serve", "--port", String(port), ...extra], { cwd, stdio: "ignore" });
+  const plainPort = 20000 + Math.floor(Math.random() * 10000);
+  const answerPort = plainPort + 10000;
+  const plain = spawnServe(plainPort, []);
+  const answering = spawnServe(answerPort, ["--config", "examples/decisions.ts"]);
+  const plainBase = `http://127.0.0.1:${plainPort}`;
+  const base = `http://127.0.0.1:${answerPort}`;
+  const unserved = (html: string) =>
+    html.replace(/<p class="meta">served at [^<]*<\/p>/g, "").replace(/page served [^<]*/g, "page served");
+  try {
+    for (const target of [plainBase, base]) {
+      let ready = false;
+      for (let i = 0; i < 100 && !ready; i++) {
+        try {
+          ready = (await fetch(`${target}/agora`)).ok;
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
+      assert.ok(ready, `the serve at ${target} came up`);
+    }
+    // The route set answers exactly as the serve without the endpoint.
+    for (const route of ["/", "/agora", "/caminhos", "/epicos", "/state.json"]) {
+      const a = await send(plainBase, "GET", route);
+      const b = await send(base, "GET", route);
+      assert.equal(b.status, a.status, `${route} status`);
+      assert.equal(b.headers["content-type"], a.headers["content-type"], `${route} type`);
+      if (route === "/state.json") {
+        const strip = (j: Record<string, unknown> | null) => ({ ...j, servedAt: null });
+        assert.deepEqual(strip(b.json), strip(a.json), "/state.json carries the same envelope");
+      } else if (route === "/agora") {
+        assert.equal(unserved(b.text).replace('"answer":"/agora/answer"', '"answer":null'), unserved(a.text), "/agora differs only by the answer path");
+      } else {
+        assert.equal(unserved(b.text), unserved(a.text), `${route} body`);
+      }
+    }
+    const firstEvent = (target: string) =>
+      new Promise<string>((resolve, reject) => {
+        const req = get(`${target}/events`, (res) => {
+          res.once("data", (chunk: Buffer) => {
+            resolve(chunk.toString("utf8"));
+            req.destroy();
+          });
+        });
+        req.on("error", reject);
+      });
+    const [plainEvent, answerEvent] = await Promise.all([firstEvent(plainBase), firstEvent(base)]);
+    assert.ok(plainEvent.startsWith("data: ") && answerEvent.startsWith("data: "), "/events opens with the envelope on both");
+    const keys = (event: string) => Object.keys(JSON.parse(event.slice(6))).sort();
+    assert.deepEqual(keys(answerEvent), keys(plainEvent), "/events carries the same envelope");
+    // The endpoint is absent without --config.
+    assert.equal((await answerPost(plainBase, { decision: "venue", option: "hall" })).status, 404);
+    // The page with the endpoint names it; the first paint is read-only.
+    const agora = (await send(base, "GET", "/agora")).text;
+    assert.ok(agora.includes('"answer":"/agora/answer"'));
+    assert.ok(agora.includes('data-decision="venue" data-state="open"'));
+    assert.ok(agora.includes('data-decision="kept" data-state="answered"'));
+    // Refusals over HTTP on the real serve form.
+    const getAnswer = await send(base, "GET", "/agora/answer");
+    assert.equal(getAnswer.status, 405);
+    assert.equal(getAnswer.json?.refusal, "method-not-allowed");
+    const foreign = await answerPost(base, { decision: "venue", option: "hall" }, { origin: "https://evil.example" });
+    assert.equal(foreign.status, 403);
+    assert.equal(foreign.json?.refusal, "foreign-origin");
+    const unknown = await answerPost(base, { decision: "nope", option: "hall" });
+    assert.equal(unknown.json?.refusal, "unknown-decision");
+    const again = await answerPost(base, { decision: "kept", option: "online" });
+    assert.equal(again.json?.refusal, "already-answered");
+    const outside = await answerPost(base, { decision: "venue", option: "moon" });
+    assert.equal(outside.json?.refusal, "option-outside-set");
+    // The happy path from the page's own origin: the fold reads it.
+    const answered = await answerPost(base, { decision: "venue", option: "hall" }, { referer: `${base}/agora` });
+    assert.equal(answered.status, 200, answered.text);
+    assert.ok(String(answered.json?.html).includes('data-decision="venue" data-state="answered"'));
+    const after = (await send(base, "GET", "/agora")).text;
+    assert.ok(after.includes('data-decision="venue" data-state="answered"'), "the next /agora reads venue answered from the log");
+    const last = new Log(logPath).readAll().at(-1)!;
+    assert.equal(last.transition, "decisionAnswered");
+    assert.equal(last.seat, "coordinator");
+  } finally {
+    plain.kill();
+    answering.kill();
     rmSync(dir, { recursive: true, force: true });
   }
 });

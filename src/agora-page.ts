@@ -1,7 +1,7 @@
 import type { LogRecord } from "./log.ts";
 import { CHECKPOINTS_CSS, CHECKPOINTS_SCRIPT } from "./checkpoints-view.ts";
 import { SUCCESSORS_CSS, SUCCESSORS_SCRIPT } from "./successors-view.ts";
-import { DECISIONS_CSS, DECISIONS_SCRIPT } from "./decisions-view.ts";
+import { DECISIONS_CSS, DECISIONS_SCRIPT, decisionsBlockHtml, standingDecisions } from "./decisions-view.ts";
 import { LIVE_CLOCK_SCRIPT } from "./live-clock.ts";
 import { surfaceStampOfPage } from "./explore.ts";
 
@@ -150,7 +150,7 @@ function render(current) {
         + ' <span class="meta">declared at version ' + task.declaredVersion + "</span></div>",
       ).join("")
     : '<p class="empty">no work stands open in the fold.</p>';
-  document.getElementById("agora-decisions").innerHTML = decisionsBlockHtml(current.decisions);
+  document.getElementById("agora-decisions").innerHTML = decisionsBlockHtml(current.decisions, DATA.answer || null);
   document.getElementById("agora-waits").innerHTML = current.waits.length
     ? current.waits.map((wait) =>
         '<div class="row">' + chip(wait.kind, "live") + " <strong>" + escapeHtml(wait.wait) + "</strong>"
@@ -204,6 +204,50 @@ function render(current) {
       + "</div>";
   }).join("");
 }
+// The answering control: present only when the serve mounted the
+// answer endpoint (DATA.answer, the loopback explore serve with
+// --config). A click confirms, POSTs {decision, option} to the
+// endpoint and sets the section to the server's own render, folded
+// from the log after the write; a refusal stands in the row by
+// name. Nothing here claims an answer the log does not hold.
+document.getElementById("agora-answer-line").textContent = DATA.answer
+  ? "answering is mounted: an open decision's option buttons write decisionAnswered to the log through the core, under the coordinator seat; once written, the answer stands and cannot be changed here."
+  : "answering is not mounted on this page (it answers only on the loopback explore serve started with --config); the decisions here are read-only.";
+function agoraAnswerClick(event) {
+  const button = event.target && event.target.closest ? event.target.closest("button[data-dc-answer]") : null;
+  if (!button || !DATA.answer) return;
+  const decision = button.getAttribute("data-decision");
+  const option = button.getAttribute("data-option");
+  const label = button.getAttribute("data-label") || option;
+  if (typeof confirm === "function"
+    && !confirm("Answer " + decision + " with \u201c" + label + "\u201d? Once written to the log, the answer stands.")) return;
+  const row = button.closest(".decision-row");
+  const status = row ? row.querySelector(".dc-status") : null;
+  const buttons = row ? Array.from(row.querySelectorAll("button[data-dc-answer]")) : [button];
+  buttons.forEach((b) => { b.disabled = true; });
+  if (status) status.textContent = "writing the answer to the log\u2026";
+  fetch(DATA.answer, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ decision, option }),
+  })
+    .then((response) => response.json().catch(() => ({
+      ok: false, refusal: "bad-response", reason: "the serve answered " + response.status + " with no JSON body",
+    })))
+    .then((result) => {
+      if (result.ok) {
+        document.getElementById("agora-decisions").innerHTML = result.html;
+        return;
+      }
+      buttons.forEach((b) => { b.disabled = false; });
+      if (status) status.textContent = "refused (" + result.refusal + "): " + result.reason;
+    })
+    .catch((error) => {
+      buttons.forEach((b) => { b.disabled = false; });
+      if (status) status.textContent = "the answer did not reach the serve: " + (error && error.message ? error.message : String(error));
+    });
+}
+if (typeof document.addEventListener === "function") document.addEventListener("click", agoraAnswerClick);
 let records = DATA.records;
 render(board(records));
 ${LIVE_CLOCK_SCRIPT}startLiveClock({
@@ -214,8 +258,19 @@ ${LIVE_CLOCK_SCRIPT}startLiveClock({
 });
 `;
 
-export function renderAgoraHtml(logPath: string, records: LogRecord[]): string {
-  const data = JSON.stringify({ logPath, records }).replaceAll("<", "\\u003c");
+export interface AgoraPageOptions {
+  // The answer endpoint's path, when the serve mounted it
+  // (src/answer.ts); absent, the page renders no answer control.
+  answerPath?: string | null;
+}
+
+export function renderAgoraHtml(
+  logPath: string,
+  records: LogRecord[],
+  options: AgoraPageOptions = {},
+): string {
+  const answer = options.answerPath ?? null;
+  const data = JSON.stringify({ logPath, records, answer }).replaceAll("<", "\\u003c");
   const raw = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -249,7 +304,10 @@ ${CHECKPOINTS_CSS}${SUCCESSORS_CSS}${DECISIONS_CSS}</style>
 <p class="meta" id="entries-line"></p>
 <p class="meta" id="live-line">live: connecting…</p>
 <section class="panel"><h2>Agora: work standing open</h2><div id="agora-now"></div></section>
-<section class="panel"><h2>Decisions</h2><div id="agora-decisions"></div></section>
+<section class="panel"><h2>Decisions</h2>
+<p class="meta" id="agora-answer-line"></p>
+<noscript><p class="meta">answering needs scripting: with it off, this page renders every decision and its state, read-only, and offers no answer control.</p></noscript>
+<div id="agora-decisions"></div></section>
 <section class="panel"><h2>Waits</h2><div id="agora-waits"></div></section>
 <section class="panel"><h2>Successors</h2><div id="agora-successors"></div></section>
 <section class="panel"><h2>Work</h2><div id="agora-tasks"></div></section>
@@ -268,8 +326,10 @@ ${AGORA_SCRIPT}
   // page's code with the data normalized out, so the live clock
   // reloads an open Agora tab when its code moves.
   const stamp = surfaceStampOfPage(raw, data, esc(logPath), records.length);
-  return raw.replace(
-    '<meta charset="utf-8">',
-    `<meta charset="utf-8">\n<meta name="acta-surface" content="${stamp}">`,
-  );
+  // The Decisions block's first paint, rendered on the server and
+  // read-only, so the section stands with scripting off. It goes in
+  // after the stamp, which hashes the page's code, not its data.
+  return raw
+    .replace('<meta charset="utf-8">', `<meta charset="utf-8">\n<meta name="acta-surface" content="${stamp}">`)
+    .replace('<div id="agora-decisions"></div>', `<div id="agora-decisions">${decisionsBlockHtml(standingDecisions(records))}</div>`);
 }
