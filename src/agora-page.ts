@@ -2,12 +2,16 @@ import type { LogRecord } from "./log.ts";
 import { CHECKPOINTS_CSS, CHECKPOINTS_SCRIPT } from "./checkpoints-view.ts";
 import { SUCCESSORS_CSS, SUCCESSORS_SCRIPT } from "./successors-view.ts";
 import { DECISIONS_CSS, DECISIONS_SCRIPT } from "./decisions-view.ts";
+import { LIVE_CLOCK_SCRIPT } from "./live-clock.ts";
+import { surfaceStampOfPage } from "./explore.ts";
 
 // The Agora page markup: one self-contained page whose script
 // derives the board from the records it embeds (the mirror of
 // agoraBoard in agora.ts), renders it, and keeps it live over
-// the serve mode's events stream. The poll of the page itself
-// is the fallback for a stream that closes for good.
+// the serve mode's events stream. The stream, the poll floor, the
+// watchdog, the liveness seal and the surface stamp reload are the
+// shared live clock (src/live-clock.ts), the same text the
+// explorer embeds, so the two pages cannot drift apart again.
 
 function esc(value: string): string {
   return value
@@ -202,47 +206,17 @@ function render(current) {
 }
 let records = DATA.records;
 render(board(records));
-const liveLineEl = document.getElementById("live-line");
-let pollingStarted = false;
-function startPolling() {
-  if (pollingStarted) return;
-  pollingStarted = true;
-  setInterval(async () => {
-    try {
-      const response = await fetch(window.location.href, { cache: "no-store" });
-      if (!response.ok) return;
-      const doc = new DOMParser().parseFromString(await response.text(), "text/html");
-      const el = doc.getElementById("acta-data");
-      if (!el) return;
-      const fresh = JSON.parse(el.textContent).records;
-      if (fresh.length !== records.length) {
-        records = fresh;
-        render(board(records));
-      }
-      if (liveLineEl) liveLineEl.textContent = "live: polling every 3s, last refreshed " + new Date().toISOString();
-    } catch { return; }
-  }, 3000);
-}
-try {
-  const source = new EventSource("/events");
-  source.onmessage = (event) => {
-    let envelope;
-    try { envelope = JSON.parse(event.data); } catch { return; }
-    if (liveLineEl) liveLineEl.textContent = "live: streaming, last event " + new Date().toISOString();
-    if (Array.isArray(envelope.records) && envelope.records.length !== records.length) {
-      records = envelope.records;
-      render(board(records));
-    }
-  };
-  source.onerror = () => {
-    if (source.readyState === EventSource.CLOSED) startPolling();
-  };
-} catch { startPolling(); }
+${LIVE_CLOCK_SCRIPT}startLiveClock({
+  currentRecords: () => records,
+  accept: (fresh) => { records = fresh; render(board(records)); },
+  atTop: () => window.scrollY <= 4,
+  beforeReload: () => {},
+});
 `;
 
 export function renderAgoraHtml(logPath: string, records: LogRecord[]): string {
   const data = JSON.stringify({ logPath, records }).replaceAll("<", "\\u003c");
-  return `<!DOCTYPE html>
+  const raw = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -290,4 +264,12 @@ ${AGORA_SCRIPT}
 </body>
 </html>
 `;
+  // The surface stamp, as the explorer carries it: a hash of the
+  // page's code with the data normalized out, so the live clock
+  // reloads an open Agora tab when its code moves.
+  const stamp = surfaceStampOfPage(raw, data, esc(logPath), records.length);
+  return raw.replace(
+    '<meta charset="utf-8">',
+    `<meta charset="utf-8">\n<meta name="acta-surface" content="${stamp}">`,
+  );
 }

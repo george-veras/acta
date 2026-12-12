@@ -144,8 +144,8 @@ test("the served explorer in live form carries the poller and the fresh fold", a
     // The live machinery rides the served page: the pollable
     // data element, the poll cadence and the live line.
     assert.ok(firstBody.includes('id="acta-data"'));
-    assert.ok(firstBody.includes("const POLL_MS = 3000"));
-    assert.ok(firstBody.includes("live: polling every 3s, last refreshed"));
+    assert.ok(firstBody.includes("const LIVE_HEARTBEAT_MS = 5000"));
+    assert.ok(firstBody.includes("live: connecting, page served"));
     assert.ok(firstBody.includes("2 entries, folded fresh"));
 
     appendFileSync(
@@ -199,7 +199,7 @@ test("the CLI serve form stays up and answers (the wiring, end to end)", async (
     assert.ok(body.includes("1 entries, folded fresh"));
     // The CLI's explore serve form is the live form.
     assert.ok(body.includes('id="acta-data"'));
-    assert.ok(body.includes("const POLL_MS = 3000"));
+    assert.ok(body.includes("const LIVE_HEARTBEAT_MS = 5000"));
   } finally {
     child.kill("SIGTERM");
     rmSync(dir, { recursive: true, force: true });
@@ -451,6 +451,111 @@ test("the /caminhos route: the trails from the records file beside the log, its 
     assert.equal((await fetch(`${base}/agora`)).status, 200);
   } finally {
     child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The heartbeat: while a client holds the events stream the server
+// pings it on a fixed cadence, log changed or not, as a named event
+// carrying the serving instant and the entry count; a change still
+// pushes at once as the unnamed envelope, its shape untouched.
+function heartbeatServe(logPath: string, heartbeatMs: number) {
+  return serveLog(
+    logPath,
+    (path) => {
+      const folded = inspectLog(path);
+      return { html: renderInspectHtml(folded), entries: folded.entries };
+    },
+    0,
+    (path) => {
+      const folded = inspectLog(path);
+      const { records: _records, ...state } = folded;
+      return { entries: folded.entries, state };
+    },
+    undefined,
+    undefined,
+    { heartbeatMs },
+  );
+}
+
+interface StreamEvent {
+  name: string;
+  data: Record<string, unknown>;
+}
+
+async function readEvents(base: string, signal: AbortSignal) {
+  const response = await fetch(`${base}/events`, { signal });
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const complete = (): StreamEvent[] =>
+    buffer.split("\n\n").slice(0, -1).map((block) => {
+      const lines = block.split("\n");
+      const name = lines.find((line) => line.startsWith("event: "))?.slice(7) ?? "message";
+      const data = JSON.parse(lines.find((line) => line.startsWith("data: "))?.slice(6) ?? "{}");
+      return { name, data };
+    });
+  return async (until: (events: StreamEvent[]) => boolean, ms = 5000): Promise<StreamEvent[]> => {
+    const deadline = Date.now() + ms;
+    while (!until(complete())) {
+      if (Date.now() > deadline) throw new Error(`timed out; got: ${buffer}`);
+      const { value, done } = await reader.read();
+      if (done) throw new Error("the events stream closed early");
+      buffer += decoder.decode(value, { stream: true });
+    }
+    return complete();
+  };
+}
+
+test("the events stream pings on the cadence over a still log, each ping named and distinct from a change", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })), "utf8");
+  const server = heartbeatServe(logPath, 150);
+  const controller = new AbortController();
+  try {
+    const base = await baseUrl(server);
+    const started = Date.now();
+    const read = await readEvents(base, controller.signal);
+    const events = await read((all) => all.filter((event) => event.name === "ping").length >= 3);
+    const elapsed = Date.now() - started;
+    assert.equal(events[0].name, "message", "the connect envelope is not the first event");
+    assert.equal(events.filter((event) => event.name === "message").length, 1, "a still log pushed a change");
+    const pings = events.filter((event) => event.name === "ping");
+    for (const ping of pings) {
+      assert.equal(ping.data.ping, true);
+      assert.equal(ping.data.entries, 1, "the ping does not carry the log's entry count");
+      assert.ok(!Number.isNaN(Date.parse(String(ping.data.servedAt))), "the ping carries no serving instant");
+      assert.ok(!("state" in ping.data), "the ping carries the fold");
+    }
+    assert.ok(elapsed >= 400, `three pings at 150ms arrived in ${elapsed}ms`);
+  } finally {
+    controller.abort();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an append still pushes its change envelope at once, not at the next ping, in the envelope's own shape", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })), "utf8");
+  const server = heartbeatServe(logPath, 60_000);
+  const controller = new AbortController();
+  try {
+    const base = await baseUrl(server);
+    const read = await readEvents(base, controller.signal);
+    await read((all) => all.length >= 1);
+    const appendedAt = Date.now();
+    appendFileSync(logPath, lineOf(record(2, "verified", "verifier", { session: "alpha" })), "utf8");
+    const events = await read((all) => all.some((event) => event.data.entries === 2));
+    assert.ok(Date.now() - appendedAt < 2000, "the change waited for a ping");
+    assert.ok(events.every((event) => event.name === "message"), "a ping arrived before the minute cadence");
+    const change = events.find((event) => event.data.entries === 2)!;
+    assert.deepEqual(Object.keys(change.data), ["logPath", "entries", "servedAt", "state"]);
+  } finally {
+    controller.abort();
+    server.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

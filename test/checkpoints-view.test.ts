@@ -157,7 +157,7 @@ function runPage(html: string, hash = ""): Map<string, Record<string, unknown>> 
     setInterval: () => 0,
     setTimeout: () => 0,
     fetch: async () => ({ ok: false }),
-    EventSource: class { static CLOSED = 2; readyState = 0; },
+    EventSource: class { static CLOSED = 2; readyState = 0; addEventListener() {} close() {} },
     DOMParser: class {},
   };
   new Function(...Object.keys(sandbox), body)(...Object.values(sandbox));
