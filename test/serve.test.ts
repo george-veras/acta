@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { copyFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -449,6 +449,93 @@ test("the /caminhos route: the trails from the records file beside the log, its 
     assert.match(refusedHtml, /data-state="refused"/);
     assert.match(refusedHtml, /does not read: the file is not valid JSON/);
     assert.equal((await fetch(`${base}/agora`)).status, 200);
+  } finally {
+    child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the /epicos route: the board from the records file beside the log, bars on first paint, its empty state, its refusals, the other routes as before", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-epicos-"));
+  const logPath = join(dir, "operation.jsonl");
+  const recordsPath = join(dir, "epicos.json");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })), "utf8");
+  copyFileSync(new URL("./fixtures/epicos-fixture.json", import.meta.url), recordsPath);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const child: ChildProcess = spawn(
+    process.execPath,
+    ["src/cli.ts", "explore", logPath, "--serve", "--port", String(port)],
+    { cwd: new URL("..", import.meta.url).pathname, stdio: "ignore" },
+  );
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    let ready = false;
+    for (let i = 0; i < 100 && !ready; i++) {
+      try {
+        ready = (await fetch(`${base}/agora`)).ok;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+    assert.ok(ready, "the serve form came up");
+    const page = await fetch(`${base}/epicos`);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    const firstPaint = html.slice(0, html.indexOf("<script"));
+    assert.deepEqual(
+      [...firstPaint.matchAll(/data-slug="([^"]+)"/g)].map((m) => m[1]),
+      ["sofia-intake", "receita-checkout", "lancamento", "guia-conexao"],
+    );
+    assert.match(firstPaint, /class="ep-fill" style="width:60%"><\/span><\/span> <span class="ep-frac">12\/20 pousadas · 60%/);
+    assert.match(firstPaint, /class="ep-fill" style="width:50%"><\/span><\/span> <span class="ep-frac">7\/14 pousadas · 50%/);
+    assert.ok(firstPaint.includes('<p class="ep-verdict">40 frentes em 4 epicos, 25 pousadas; esta ordem é a prioridade de disparo.</p>'));
+    assert.match(firstPaint, /composedAt <strong class="ep-composed">2026-12-12T20:00:00Z<\/strong>/);
+    assert.ok(firstPaint.includes(recordsPath), "the source line names the file");
+    assert.equal(firstPaint.split('data-motivo="true"').length - 1, 2);
+    assert.match(html, /name="acta-surface" content="[0-9a-f]{16}"/);
+    // The other routes answer as before.
+    const root = await fetch(`${base}/`);
+    assert.equal(root.status, 200);
+    assert.match(await root.text(), /name="acta-surface"/);
+    const agora = await fetch(`${base}/agora`);
+    assert.equal(agora.status, 200);
+    assert.match(await agora.text(), /<h1>acta agora<\/h1>/);
+    const caminhos = await fetch(`${base}/caminhos`);
+    assert.equal(caminhos.status, 200);
+    assert.match(await caminhos.text(), /data-state="missing"/);
+    const state = (await (await fetch(`${base}/state.json`)).json()) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(state).sort(), ["entries", "logPath", "records", "servedAt", "state", "surface"]);
+    assert.equal(state.entries, 1);
+    const controller = new AbortController();
+    const events = await fetch(`${base}/events`, { signal: controller.signal });
+    assert.equal(events.status, 200);
+    const first = await events.body!.getReader().read();
+    assert.ok(new TextDecoder().decode(first.value).startsWith("data: {"));
+    controller.abort();
+    // A row that does not sum: the named refusal naming the row, still 200.
+    const bad = JSON.parse(readFileSync(recordsPath, "utf8"));
+    bad.rows[1].fila = 3;
+    writeFileSync(recordsPath, JSON.stringify(bad), "utf8");
+    const rowRefused = await fetch(`${base}/epicos`);
+    assert.equal(rowRefused.status, 200);
+    const rowRefusedHtml = await rowRefused.text();
+    assert.ok(rowRefusedHtml.includes('data-state="refused" data-row="row 2 (receita-checkout)"'));
+    assert.ok(rowRefusedHtml.includes("row 2 (receita-checkout): the states sum to 9 but total reads 6"));
+    assert.doesNotMatch(rowRefusedHtml.slice(0, rowRefusedHtml.indexOf("<script")), /class="ep-row"/);
+    // A missing file: the named empty state, still 200.
+    unlinkSync(recordsPath);
+    const missing = await fetch(`${base}/epicos`);
+    assert.equal(missing.status, 200);
+    const missingHtml = await missing.text();
+    assert.ok(missingHtml.includes(`No records file at <code>${recordsPath}</code>: no board is claimed.`));
+    assert.doesNotMatch(missingHtml.slice(0, missingHtml.indexOf("<script")), /data-slug=/);
+    // A malformed file: the named refusal, still 200, other routes untouched.
+    writeFileSync(recordsPath, "{ not json", "utf8");
+    const refused = await fetch(`${base}/epicos`);
+    assert.equal(refused.status, 200);
+    assert.match(await refused.text(), /data-state="refused">The records file at <code>[^<]+<\/code> does not read: the file is not valid JSON/);
+    assert.equal((await fetch(`${base}/agora`)).status, 200);
+    assert.equal((await fetch(`${base}/caminhos`)).status, 200);
   } finally {
     child.kill();
     rmSync(dir, { recursive: true, force: true });

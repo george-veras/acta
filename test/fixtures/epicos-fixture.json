@@ -1,0 +1,57 @@
+{
+  "composedAt": "2026-12-12T20:00:00Z",
+  "verdict": "40 frentes em 4 epicos, 25 pousadas; esta ordem é a prioridade de disparo.",
+  "rows": [
+    {
+      "slug": "sofia-intake",
+      "name": "Sofia e intake",
+      "descricaoBreve": "A conversa da Sofia e a entrada de clientes",
+      "total": 20,
+      "pousadas": 12,
+      "fila": 4,
+      "ativas": 1,
+      "estacionadas": 1,
+      "baixadas": 2,
+      "motivo": "Banca fechada: item7 espera a Meta; demais, coordenadora.",
+      "opcoes": [
+        { "dono": "coordenadora", "texto": "A coordenadora admite as frentes do topo do epico, com preco" },
+        { "dono": "George", "texto": "George escolhe quais frentes do topo sobem primeiro" }
+      ]
+    },
+    {
+      "slug": "receita-checkout",
+      "name": "Receita e checkout",
+      "descricaoBreve": "Assinatura, planos e pagamento via Paddle",
+      "total": 6,
+      "pousadas": 6,
+      "fila": 0,
+      "ativas": 0,
+      "estacionadas": 0,
+      "baixadas": 0
+    },
+    {
+      "slug": "lancamento",
+      "name": "Lançamento",
+      "descricaoBreve": "O lançamento no Brasil em 27 de novembro",
+      "total": 0,
+      "pousadas": 0,
+      "fila": 0,
+      "ativas": 0,
+      "estacionadas": 0,
+      "baixadas": 0
+    },
+    {
+      "slug": "guia-conexao",
+      "name": "Guia de conexao",
+      "descricaoBreve": "Conexão do WhatsApp da firma ao Mandato",
+      "total": 14,
+      "pousadas": 7,
+      "fila": 1,
+      "ativas": 1,
+      "motivo": "Bloqueado: espera a aprovacao da Meta na App Review, submissao enviada em 2026-11-30.",
+      "opcoes": [
+        { "dono": "Meta", "texto": "Aguardar a decisao da Meta sobre a submissao" }
+      ]
+    }
+  ]
+}
