@@ -53,6 +53,7 @@ import {
   exploreSurfaceStamp,
 } from "./explore.ts";
 import { renderAgoraHtml } from "./agora-page.ts";
+import { caminhosPage } from "./caminhos-page.ts";
 import { serveLog } from "./serve.ts";
 
 function arg(flag: string): string | undefined {
@@ -146,6 +147,9 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
           const records = new Log(logPath).readAll();
           return { html: renderAgoraHtml(logPath, records), entries: records.length };
         },
+        // The trails reading: caminhos.json beside the log, read
+        // fresh per request, not the fold (src/caminhos-page.ts).
+        "/caminhos": caminhosPage,
       },
     );
     console.log(`acta explore serving ${target} at http://127.0.0.1:${port}/`);
