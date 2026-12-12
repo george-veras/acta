@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { defineActa, type EffectContext } from "../src/index.ts";
+import checkpointsConfig from "./checkpoints.ts";
 
 // The S5 reference configuration: the first real user of Acta,
 // modeled end to end. A launcher wraps a build session; when the
@@ -265,3 +266,159 @@ export default defineActa({
     watcher: { manifest: { transitions: ["depositMissed"] } },
   },
 });
+
+// The birth step (front acta-sessiondeclared-lancamento, 2026-12-12).
+// The launcher writes a session's birth before the session runs. The
+// declared data, priced with the brief and copied into a sidecar file,
+// is the birth's single source: the launcher reads it, writes
+// `sessionDeclared` (the checkpoints reference transition, reused from
+// examples/checkpoints.ts) and then `workDeclared` (the work
+// declaration, added to that configuration with the launcher among its
+// seats, as the operation config carries it), both under the launcher
+// seat, and only then spawns the session. A refusal of either write
+// aborts the birth: nothing is spawned, and the refusal is the
+// outcome's reason. A sessionDeclared that landed before a refused
+// workDeclared stands in the log; the outcome names the split birth.
+// A launch without declared data spawns the session with nothing
+// written, exactly as this flow ran before the launcher wrote births.
+
+const WorkState = {
+  type: "object",
+  required: ["records"],
+  additionalProperties: false,
+  properties: {
+    records: {
+      type: "array",
+      items: {
+        type: "object",
+        required: ["task", "worker", "class", "front", "status"],
+        properties: {
+          task: { type: "string" },
+          worker: { type: "string" },
+          class: { type: "string", enum: ["agent", "coordinator"] },
+          front: { type: "string" },
+          status: { type: "string", enum: ["declared"] },
+        },
+      },
+    },
+  },
+};
+
+const WorkDeclaredInput = {
+  type: "object",
+  required: ["task", "worker", "class", "front"],
+  additionalProperties: false,
+  properties: {
+    task: { type: "string", minLength: 1 },
+    worker: { type: "string", minLength: 1 },
+    class: { type: "string", enum: ["agent", "coordinator"] },
+    front: { type: "string", minLength: 1 },
+  },
+};
+
+interface WorkRecord {
+  task: string;
+  worker: string;
+  class: string;
+  front: string;
+  status: string;
+}
+
+export const birthConfig = defineActa({
+  slices: {
+    ...checkpointsConfig.slices,
+    work: { schema: WorkState, initial: { records: [] } },
+  },
+  transitions: {
+    ...checkpointsConfig.transitions,
+    workDeclared: {
+      slice: "work",
+      seats: ["coordinator", "launcher"],
+      input: WorkDeclaredInput,
+      guard: (slice, payload) => {
+        const task = (payload as { task: string }).task;
+        return (slice as { records: WorkRecord[] }).records.some((r) => r.task === task)
+          ? `task "${task}" is already declared`
+          : true;
+      },
+      apply: (slice, payload) => {
+        const { task, worker, class: workClass, front } = payload as Omit<WorkRecord, "status">;
+        const records = (slice as { records: WorkRecord[] }).records;
+        return { records: [...records, { task, worker, class: workClass, front, status: "declared" }] };
+      },
+    },
+  },
+  effects: checkpointsConfig.effects,
+  seats: {
+    ...checkpointsConfig.seats,
+    launcher: {
+      manifest: {
+        transitions: [...(checkpointsConfig.seats.launcher?.manifest?.transitions ?? []), "workDeclared"],
+      },
+    },
+    coordinator: { manifest: { transitions: ["workDeclared"] } },
+  },
+});
+
+// The sidecar's shape: the brief's birth block, byte for byte.
+export interface DeclaredData {
+  session: string;
+  front: string;
+  band: string;
+  ceiling: number;
+  checkpoints: string[];
+  work: { task: string; worker: string; class: string; front: string };
+}
+
+export interface BirthOutcome {
+  spawned: boolean;
+  written: string[];
+  reason?: string;
+}
+
+// The launcher seat's write path: an Acta bound to the launcher seat,
+// or an ActaClient's call, either returns the outcome as data.
+export type LauncherPropose = (
+  transition: string,
+  payload: unknown,
+) => Promise<{ ok: boolean; reason?: unknown }>;
+
+export async function launch(options: {
+  session: string;
+  declaredPath?: string;
+  propose: LauncherPropose;
+  spawn: () => unknown;
+}): Promise<BirthOutcome> {
+  const { session, declaredPath, propose, spawn } = options;
+  if (declaredPath === undefined) {
+    await spawn();
+    return { spawned: true, written: [] };
+  }
+  const declared = JSON.parse(readFileSync(declaredPath, "utf8")) as DeclaredData;
+  if (declared.session !== session) {
+    return {
+      spawned: false,
+      written: [],
+      reason: `declared session "${declared.session}" is not the launched session "${session}"`,
+    };
+  }
+  const written: string[] = [];
+  const { front, checkpoints, band, ceiling } = declared;
+  const birth = await propose("sessionDeclared", { session, front, checkpoints, band, ceiling });
+  if (!birth.ok) {
+    return { spawned: false, written, reason: `sessionDeclared refused: ${String(birth.reason)}` };
+  }
+  written.push("sessionDeclared");
+  const { task, worker, class: workClass, front: workFront } = declared.work;
+  const work = await propose("workDeclared", { task, worker, class: workClass, front: workFront });
+  if (!work.ok) {
+    return {
+      spawned: false,
+      written,
+      reason: `workDeclared refused: ${String(work.reason)}; split birth, the sessionDeclared stands in the log`,
+    };
+  }
+  written.push("workDeclared");
+  await spawn();
+  return { spawned: true, written };
+}
