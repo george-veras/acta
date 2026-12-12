@@ -1,5 +1,6 @@
 import type { LogRecord } from "./log.ts";
 import { subjectOfPayload } from "./explore.ts";
+import { sessionCheckpoints, type SessionCheckpointsView } from "./checkpoints-view.ts";
 
 // The Agora page: the reference client of the state contract.
 // Where the explorer visits the log point by point, the Agora
@@ -20,7 +21,7 @@ import { subjectOfPayload } from "./explore.ts";
 
 export interface AgoraSession {
   name: string;
-  status: "verified" | "deposited" | "failed" | "missed";
+  status: "declared" | "verified" | "deposited" | "failed" | "missed";
   version: number;
 }
 
@@ -67,6 +68,9 @@ export interface AgoraBoard {
   sessions: AgoraSession[];
   tasks: AgoraTask[];
   fronts: AgoraFront[];
+  // Every declared session's checkpoints, declared against hit,
+  // from the shared derivation in checkpoints-view.ts.
+  declared: SessionCheckpointsView[];
 }
 
 function asRecord(payload: unknown): Record<string, unknown> | null {
@@ -105,7 +109,12 @@ export function agoraBoard(records: LogRecord[]): AgoraBoard {
 
     if (record.slice === "sessions" && subject) {
       const prior = sessions.get(subject);
-      let status: AgoraSession["status"] = prior?.status ?? "deposited";
+      // A session the log only declared (and hit checkpoints for)
+      // has not deposited: it reads declared until a deposit.
+      const lifeOnly =
+        record.transition === "sessionDeclared" || record.transition === "checkpointHit";
+      let status: AgoraSession["status"] = prior?.status ?? (lifeOnly ? "declared" : "deposited");
+      if (record.transition === "deposit" && status === "declared") status = "deposited";
       if (record.transition === "verified") status = "verified";
       if (record.transition === "verificationFailed" || record.transition === "effectFailed") {
         status = "failed";
@@ -188,5 +197,6 @@ export function agoraBoard(records: LogRecord[]): AgoraBoard {
     sessions: [...sessions.values()].sort((a, b) => b.version - a.version),
     tasks: [...tasks.values()].sort((a, b) => b.declaredVersion - a.declaredVersion),
     fronts: [...fronts.values()].sort((a, b) => b.lastVersion - a.lastVersion),
+    declared: sessionCheckpoints(records),
   };
 }

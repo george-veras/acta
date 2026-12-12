@@ -1,3 +1,4 @@
+import { CHECKPOINTS_CSS, CHECKPOINTS_SCRIPT } from "./checkpoints-view.ts";
 import { createHash } from "node:crypto";
 import { Log, type LogRecord } from "./log.ts";
 
@@ -511,7 +512,9 @@ export function renderExploreHtml(
   .changed { color: #8a6d00; }
   pre { font-size: 0.82rem; white-space: pre-wrap; word-break: break-all; margin: 0; }
   .empty { color: #555; }
-</style>
+  .cp-session { padding: 0.3rem 0; border-bottom: 1px solid #eeeee8; font-size: 0.88rem; }
+  .cp-session:last-child { border-bottom: none; }
+${CHECKPOINTS_CSS}</style>
 </head>
 <body>
 <h1>acta explore</h1>
@@ -525,6 +528,7 @@ ${fragments.liveLine}<div class="layout">
       <button id="next" type="button">next</button>
       <span id="position"></span>
     </div>
+    <section class="panel"><h2>Declared sessions: checkpoints</h2><div id="checkpoints"></div></section>
     <section class="panel"><h2>State tree</h2><div id="tree"></div></section>
     <section class="panel"><h2>What this entry changed</h2><div id="diff"></div></section>
     <section class="panel"><h2>The entry</h2><pre id="record"></pre></section>
@@ -547,6 +551,7 @@ function subjectOf(payload) {
   if (typeof record.wait === "string") return record.wait;
   return null;
 }
+${CHECKPOINTS_SCRIPT}
 let workerByTaskCache = null;
 function workerByTask() {
   if (workerByTaskCache) return workerByTaskCache;
@@ -692,6 +697,13 @@ function select(n) {
     : "state after entry " + selected + " of " + records.length
       + " (version " + state.version + ")";
   document.getElementById("tree").innerHTML = treeHtml(state, true);
+  // The declared sessions as of the selected point: the same
+  // derivation the Agora page runs, over the entries up to it.
+  const declaredViews = sessionCheckpoints(records.slice(0, selected));
+  document.getElementById("checkpoints").innerHTML = declaredViews.length
+    ? declaredViews.map((view) => '<div class="cp-session"><strong>' + escapeHtml(view.session)
+        + "</strong>" + checkpointsBlockHtml(view) + "</div>").join("")
+    : '<p class="empty">No session stands declared at this point.</p>';
   const diffEl = document.getElementById("diff");
   if (selected === 0) {
     diffEl.innerHTML = '<p class="empty">No entry selected.</p>';
