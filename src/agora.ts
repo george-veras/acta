@@ -130,7 +130,14 @@ export function agoraBoard(records: LogRecord[]): AgoraBoard {
           actorOf(payload) ??
           (typeof payload.task === "string" ? workerByTask.get(payload.task) ?? null : null);
         front.acts.push({ seq: record.seq, kind, actor, at: record.at });
-        if (kind === "checkpoint") {
+        // The named field first: an act carrying payload.checkpoint
+        // names its checkpoint as data. Parsing the detail text
+        // stays as the fallback for acts written before the field.
+        const named =
+          typeof payload.checkpoint === "string" && payload.checkpoint ? payload.checkpoint : null;
+        if (named) {
+          front.checkpoints.push(named);
+        } else if (kind === "checkpoint") {
           const detail = typeof payload.detail === "string" ? payload.detail : "";
           const named = /Checkpoint ([a-z0-9-]+)/i.exec(detail);
           front.checkpoints.push(named ? named[1] : detail.slice(0, 40) || "checkpoint");

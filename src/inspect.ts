@@ -40,6 +40,19 @@ import { Log, type LogRecord } from "./log.ts";
 // every work record on the card of the front it serves and in
 // the work list, so a declaration whose deposit never came is
 // as visible as a session that never deposited.
+//
+// Declarations and checkpoint hits (the `sessionDeclared` and
+// `checkpointHit` transitions, seat `launcher`) are the session's
+// declared life between its launch and its deposit. The birth
+// entry names the checkpoints its brief declared at pricing time;
+// each hit claims one of them. The fold keeps the first
+// declaration of a session on its card, with every hit inside the
+// declared set and its instant, the declared names still missing,
+// and the instant of the last record that names the session, so a
+// stall reads as state before the deadline expires. A name outside
+// the declared set, or a second hit of the same name, never enters
+// the card: the guard refuses it at write time, and the fold keeps
+// the same rule for a log written without that guard.
 
 export interface InspectedDeposit {
   seq: number;
@@ -78,6 +91,25 @@ export interface InspectedWork {
   closedAt?: string;
 }
 
+export interface InspectedCheckpointHit {
+  checkpoint: string;
+  seq: number;
+  at: string;
+  seat: string;
+}
+
+export interface InspectedCheckpoints {
+  front?: string;
+  declared: string[];
+  band?: string;
+  ceiling?: number;
+  declaredSeq: number;
+  declaredAt: string;
+  hits: InspectedCheckpointHit[];
+  missing: string[];
+  lastActivityAt: string;
+}
+
 export interface InspectedSession {
   session: string;
   deposit: InspectedDeposit | null;
@@ -88,6 +120,7 @@ export interface InspectedSession {
   landing: InspectedLanding | null;
   deadlines: InspectedDeadline[];
   work: InspectedWork[];
+  checkpoints: InspectedCheckpoints | null;
 }
 
 export type InspectedDeadlineStatus = "satisfied" | "missed" | "open";
@@ -142,6 +175,13 @@ function stringField(payload: unknown, key: string): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function stringArrayField(payload: unknown, key: string): string[] | undefined {
+  const value = asRecord(payload)?.[key];
+  return Array.isArray(value) && value.every((item) => typeof item === "string")
+    ? [...(value as string[])]
+    : undefined;
+}
+
 // Shallow payload matching, the store's own rule for deadline
 // satisfaction (src/store.ts): every key of the declared subset
 // must be present in the record's payload with a deeply equal
@@ -187,6 +227,7 @@ export function foldLog(
         landing: null,
         deadlines: [],
         work: [],
+        checkpoints: null,
       };
       sessions.set(name, found);
     }
@@ -198,7 +239,38 @@ export function foldLog(
 
   for (const record of records) {
     const session = stringField(record.payload, "session");
-    if (record.transition === "deposit" && session) {
+    if (record.transition === "sessionDeclared" && session) {
+      const card = sessionOf(session);
+      const declared = stringArrayField(record.payload, "checkpoints");
+      if (!card.checkpoints && declared) {
+        const ceiling = asRecord(record.payload)?.ceiling;
+        const front = stringField(record.payload, "front");
+        const band = stringField(record.payload, "band");
+        card.checkpoints = {
+          ...(front ? { front } : {}),
+          declared,
+          ...(band ? { band } : {}),
+          ...(typeof ceiling === "number" ? { ceiling } : {}),
+          declaredSeq: record.seq,
+          declaredAt: record.at,
+          hits: [],
+          missing: [...declared],
+          lastActivityAt: record.at,
+        };
+      }
+    } else if (record.transition === "checkpointHit" && session) {
+      const declaration = sessions.get(session)?.checkpoints;
+      const checkpoint = stringField(record.payload, "checkpoint");
+      if (
+        declaration &&
+        checkpoint &&
+        declaration.declared.includes(checkpoint) &&
+        !declaration.hits.some((h) => h.checkpoint === checkpoint)
+      ) {
+        declaration.hits.push({ checkpoint, seq: record.seq, at: record.at, seat: record.seat });
+        declaration.missing = declaration.missing.filter((name) => name !== checkpoint);
+      }
+    } else if (record.transition === "deposit" && session) {
       const card = sessionOf(session);
       if (!card.deposit) {
         card.deposit = {
@@ -318,6 +390,10 @@ export function foldLog(
         }
       }
     }
+    // Last activity: any record that names a declared session
+    // (its hits, its deposit, its verdict) moves the card's clock.
+    const active = session ? sessions.get(session)?.checkpoints : undefined;
+    if (active) active.lastActivityAt = record.at;
   }
 
   const deadlines: InspectedDeadline[] = [];
