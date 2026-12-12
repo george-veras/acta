@@ -54,6 +54,7 @@ import {
 } from "./explore.ts";
 import { renderAgoraHtml } from "./agora-page.ts";
 import { caminhosPage } from "./caminhos-page.ts";
+import { epicosPage } from "./epicos-page.ts";
 import { serveLog } from "./serve.ts";
 
 function arg(flag: string): string | undefined {
@@ -150,6 +151,9 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
         // The trails reading: caminhos.json beside the log, read
         // fresh per request, not the fold (src/caminhos-page.ts).
         "/caminhos": caminhosPage,
+        // The epics board: epicos.json beside the log, read fresh
+        // per request, not the fold (src/epicos-page.ts).
+        "/epicos": epicosPage,
       },
     );
     console.log(`acta explore serving ${target} at http://127.0.0.1:${port}/`);
