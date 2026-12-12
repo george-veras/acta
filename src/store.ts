@@ -1,8 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
-import type { ActaConfig, DeadlineDecl, EffectDecl } from "./config.ts";
+import type { ActaConfig, ApplyMeta, DeadlineDecl, EffectDecl } from "./config.ts";
 import { validate } from "./validate.ts";
 import { Log, atomicWriteFileSync, type LogRecord, type Snapshot } from "./log.ts";
 import { FileLock, LockTimeoutError } from "./lock.ts";
+
+// The stamp a folded record hands its apply: the same four facts
+// the commit path fixed when the record was written.
+function metaOf(record: LogRecord): ApplyMeta {
+  return { seq: record.seq, version: record.version, at: record.at, seat: record.seat };
+}
 
 export type ProposeResult =
   | { ok: true; version: number; record: LogRecord }
@@ -202,6 +208,7 @@ export class Acta {
       this.state[record.slice] = decl.apply(
         structuredClone(this.state[record.slice]),
         structuredClone(record.payload),
+        metaOf(record),
       );
       this.version = record.version;
       this.seq = record.seq;
@@ -363,7 +370,16 @@ export class Acta {
       const verdict = decl.guard(structuredClone(current), structuredClone(payload));
       if (verdict !== true) return { ok: false, reason: `guard refused: ${verdict}` };
     }
-    const next = decl.apply(structuredClone(current), structuredClone(payload));
+    // The stamp is fixed before apply sees it, so the record that
+    // commits carries exactly the seq, version and instant the
+    // apply folded into the slice.
+    const meta: ApplyMeta = {
+      seq: this.seq + 1,
+      version: this.version + 1,
+      at: this.now().toISOString(),
+      seat,
+    };
+    const next = decl.apply(structuredClone(current), structuredClone(payload), meta);
     const sliceCheck = validate(next, this.config.slices[decl.slice].schema, `slice "${decl.slice}"`);
     if (!sliceCheck.ok) {
       return {
@@ -372,9 +388,9 @@ export class Acta {
       };
     }
     const record: LogRecord = {
-      seq: this.seq + 1,
-      version: this.version + 1,
-      at: this.now().toISOString(),
+      seq: meta.seq,
+      version: meta.version,
+      at: meta.at,
       seat,
       transition: transitionName,
       slice: decl.slice,
@@ -644,6 +660,7 @@ export class Acta {
       state[record.slice] = decl.apply(
         structuredClone(state[record.slice]),
         structuredClone(record.payload),
+        metaOf(record),
       );
       version = record.version;
     }

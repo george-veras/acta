@@ -4,6 +4,7 @@ export {
   type ActaConfig,
   type Guard,
   type Apply,
+  type ApplyMeta,
   type EffectDecl,
   type EffectContext,
   type DeadlineDecl,
