@@ -11,6 +11,11 @@
 // every request, so the page always shows the log as it stands
 // at that second (src/serve.ts).
 // acta replay: fold the log and print the state at any version.
+// acta backlog: the verification backlog, a fold of the log alone
+// (src/backlog.ts): the deposits with no verification entry yet,
+// the current depth, the peak depth across the history, and the
+// age of the oldest unverified deposit, at the current version or
+// at any version with --to. Read only; it never writes.
 // acta serve: run the MCP server over stdio, serving one seat.
 // acta call: the one-shot client. Spawn the server for one seat,
 // propose one transition, print the outcome as JSON, and exit:
@@ -48,6 +53,7 @@
 //     as decisionAnswered through the core, src/answer.ts)
 //   acta inspect --config <config.ts> --log <log.jsonl> [--tail 10]
 //   acta replay  --config <config.ts> --log <log.jsonl> [--to <version>]
+//   acta backlog <log.jsonl> [--to <version>] [--now <iso>] [--json]
 //   acta serve   --config <config.ts> --log <log.jsonl> --seat <seat>
 //   acta call    --config <config.ts> --log <log.jsonl> --seat <seat>
 //                --transition <name> --payload '<json>'
@@ -81,6 +87,7 @@ import { serveLog, type WriteRoute } from "./serve.ts";
 import { ANSWER_PATH, answerRoute, answerUnfitness } from "./answer.ts";
 import { spawnFront } from "./spawn.ts";
 import { coordinatorWatch, readContext } from "./coordinator-watch.ts";
+import { backlogLog, renderBacklogText } from "./backlog.ts";
 
 function arg(flag: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -215,11 +222,44 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
   }
 }
 
+// The verification backlog's form: a log path (positional, or
+// --log as replay takes it), no config. Like the inspector's
+// fold, it reads the log alone. Ages are measured to the wall
+// clock when the whole log is read, to the last folded record's
+// instant under --to, and to --now when given.
+if (command === "backlog") {
+  const positional = process.argv[3] && !process.argv[3].startsWith("--") ? process.argv[3] : undefined;
+  const target = positional ?? arg("--log");
+  if (!target) {
+    console.error("usage: acta backlog <log.jsonl> [--to <version>] [--now <iso>] [--json]");
+    process.exit(2);
+  }
+  if (!existsSync(target)) {
+    console.error(`acta backlog: no log at ${target}`);
+    process.exit(2);
+  }
+  const to = arg("--to");
+  const toVersion = to === undefined ? undefined : Number(to);
+  if (toVersion !== undefined && !Number.isInteger(toVersion)) {
+    console.error(`acta backlog: --to must be a version number, got ${to}`);
+    process.exit(2);
+  }
+  const now = arg("--now");
+  if (now !== undefined && Number.isNaN(Date.parse(now))) {
+    console.error(`acta backlog: --now must be an ISO instant, got ${now}`);
+    process.exit(2);
+  }
+  const asOf = now ?? (toVersion === undefined ? new Date().toISOString() : undefined);
+  const backlog = backlogLog(target, { toVersion, asOf });
+  console.log(process.argv.includes("--json") ? JSON.stringify(backlog, null, 2) : renderBacklogText(backlog));
+  process.exit(0);
+}
+
 const configPath = arg("--config");
 const logPath = arg("--log");
 if (!command || !configPath || !logPath) {
   console.error(
-    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines|spawn|coordinator-watch> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...] [--record <record.json>] [--context <context.json>]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N] [--config <config.ts>]]",
+    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines|spawn|coordinator-watch> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...] [--record <record.json>] [--context <context.json>]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N] [--config <config.ts>]]; or acta backlog <log.jsonl> [--to <version>] [--now <iso>] [--json]",
   );
   process.exit(2);
 }
