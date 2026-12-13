@@ -27,6 +27,16 @@
 // production proof) and the watchdog spec as data. Exit 0 on a
 // completed firing, 1 on a refusal (the refusal is the output), 2
 // on usage. It fires once, when run; it never watches or schedules.
+// acta coordinator-watch: one reading of the watch over the
+// coordinator (src/coordinator-watch.ts): net one writes workMissed
+// for a coordinator declaration past its due instant without its
+// deposit; net two writes workUndeclared for evidence of work
+// (commits, branches or pull requests, artifacts) that no
+// declaration names. Both under the watcher seat, through the core.
+// The context file is the operation's data (windows, sources); the
+// cadence is the operation's, never this command's. Exit 0 on a
+// completed reading, 1 on a refusal or an unreadable source (named
+// in the output), 2 on usage.
 //
 // Usage:
 //   acta inspect <log.jsonl> [--json] [--out <page.html>]
@@ -47,6 +57,7 @@
 //                --seat <seat> [--match <k=v,k=v>] [--payload '<json>']
 //   acta check-deadlines --config <config.ts> --log <log.jsonl>
 //   acta spawn   --config <config.ts> --log <log.jsonl> --record <record.json>
+//   acta coordinator-watch --config <config.ts> --log <log.jsonl> --context <context.json>
 
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -69,6 +80,7 @@ import { epicosPage } from "./epicos-page.ts";
 import { serveLog, type WriteRoute } from "./serve.ts";
 import { ANSWER_PATH, answerRoute, answerUnfitness } from "./answer.ts";
 import { spawnFront } from "./spawn.ts";
+import { coordinatorWatch, readContext } from "./coordinator-watch.ts";
 
 function arg(flag: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -207,7 +219,7 @@ const configPath = arg("--config");
 const logPath = arg("--log");
 if (!command || !configPath || !logPath) {
   console.error(
-    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines|spawn> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...] [--record <record.json>]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N] [--config <config.ts>]]",
+    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines|spawn|coordinator-watch> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...] [--record <record.json>] [--context <context.json>]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N] [--config <config.ts>]]",
   );
   process.exit(2);
 }
@@ -338,6 +350,22 @@ if (command === "serve") {
     process.exit(2);
   }
   const outcome = await spawnFront({ config, configPath, logPath, record });
+  console.log(JSON.stringify(outcome, null, 2));
+  process.exit(outcome.ok ? 0 : 1);
+} else if (command === "coordinator-watch") {
+  const contextPath = arg("--context");
+  if (!contextPath) {
+    console.error("acta coordinator-watch needs --context <context.json>, the operation's watch context");
+    process.exit(2);
+  }
+  let context: unknown;
+  try {
+    context = readContext(contextPath);
+  } catch (caught) {
+    console.log(JSON.stringify({ ok: false, command: "coordinator-watch", refusal: "context", reason: `the context at ${contextPath} is unreadable as JSON: ${(caught as Error).message}` }));
+    process.exit(1);
+  }
+  const outcome = await coordinatorWatch({ config, logPath, context });
   console.log(JSON.stringify(outcome, null, 2));
   process.exit(outcome.ok ? 0 : 1);
 } else if (command === "inspect") {
