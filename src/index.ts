@@ -25,3 +25,14 @@ export {
   type InspectedDeadline,
   type InspectedDeadlineStatus,
 } from "./inspect.ts";
+export {
+  foldBacklog,
+  backlogLog,
+  renderBacklogText,
+  type Backlog,
+  type BacklogOptions,
+  type BacklogPoint,
+  type BacklogPosition,
+  type BacklogWait,
+  type UnverifiedDeposit,
+} from "./backlog.ts";
