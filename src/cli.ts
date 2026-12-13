@@ -20,6 +20,13 @@
 // embedder's registration act, S4) and print the outcome.
 // acta check-deadlines: the embedder's one clock act: write the
 // expiry transition of every open, due, unsatisfied deadline.
+// acta spawn: one complete firing of a front from its declared
+// record (src/spawn.ts): the named decision, the record's
+// validation, the executor-de-disparo gates read fresh, then the
+// firing acts (deposit deadline, worktree, sidecar, launcher birth,
+// production proof) and the watchdog spec as data. Exit 0 on a
+// completed firing, 1 on a refusal (the refusal is the output), 2
+// on usage. It fires once, when run; it never watches or schedules.
 //
 // Usage:
 //   acta inspect <log.jsonl> [--json] [--out <page.html>]
@@ -39,10 +46,11 @@
 //                --due <iso> --awaiting <transition> --expiry <transition>
 //                --seat <seat> [--match <k=v,k=v>] [--payload '<json>']
 //   acta check-deadlines --config <config.ts> --log <log.jsonl>
+//   acta spawn   --config <config.ts> --log <log.jsonl> --record <record.json>
 
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type { ActaConfig } from "./config.ts";
 import { Acta } from "./store.ts";
 import { Log } from "./log.ts";
@@ -60,6 +68,7 @@ import { caminhosPage } from "./caminhos-page.ts";
 import { epicosPage } from "./epicos-page.ts";
 import { serveLog, type WriteRoute } from "./serve.ts";
 import { ANSWER_PATH, answerRoute, answerUnfitness } from "./answer.ts";
+import { spawnFront } from "./spawn.ts";
 
 function arg(flag: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -198,7 +207,7 @@ const configPath = arg("--config");
 const logPath = arg("--log");
 if (!command || !configPath || !logPath) {
   console.error(
-    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N] [--config <config.ts>]]",
+    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines|spawn> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...] [--record <record.json>]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N] [--config <config.ts>]]",
   );
   process.exit(2);
 }
@@ -315,6 +324,22 @@ if (command === "serve") {
       })),
     ),
   );
+} else if (command === "spawn") {
+  const recordPath = arg("--record");
+  if (!recordPath) {
+    console.error("acta spawn needs --record <record.json>, the front's declared record");
+    process.exit(2);
+  }
+  let record: unknown;
+  try {
+    record = JSON.parse(readFileSync(recordPath, "utf8"));
+  } catch (caught) {
+    console.error(`acta spawn: the record at ${recordPath} is unreadable as JSON: ${(caught as Error).message}`);
+    process.exit(2);
+  }
+  const outcome = await spawnFront({ config, configPath, logPath, record });
+  console.log(JSON.stringify(outcome, null, 2));
+  process.exit(outcome.ok ? 0 : 1);
 } else if (command === "inspect") {
   const records = new Log(logPath).readAll();
   const { version } = Acta.replay(config, records);
