@@ -12,7 +12,7 @@ In Latin, acta are the things done and recorded. In Portuguese, an ata is the of
 
 ## Status
 
-Design proposal, December 2026. Acta claims no new science: it is a proposed interpretation of established results in coordination and state management, restated as a discipline for teams of language-model agents. The full design, its open questions and its build order live in [PROPOSAL.md](PROPOSAL.md). Acta is being developed in the open from a running reference operation: a one-person software company whose agent team coordinates through shared state files today, and whose field laws Acta generalizes.
+Working framework and design proposal, December 2026. The reference operation coordinates through it daily; the API can still move, and the version says so. Acta claims no new science: it is a proposed interpretation of established results in coordination and state management, restated as a discipline for teams of language-model agents. The full design, its open questions and its build order live in [PROPOSAL.md](PROPOSAL.md). Acta is being developed in the open from a running reference operation: a one-person software company whose agent team coordinates through shared state files today, and whose field laws Acta generalizes.
 
 Documentation lives at [acta.works](https://acta.works).
 
@@ -43,6 +43,8 @@ A runnable starter configuration ships in the package at `dist/examples/sketch.j
 (the SPEC sketch: a queue, a pulse, three seats), so a first session needs no
 configuration of your own. A configuration is a plain module exporting a `defineActa`
 result; [SPEC.md](SPEC.md) is the contract.
+
+Acta also ships the reading surfaces the reference operation runs on. `acta inspect <log.jsonl>` folds a log into sessions, deposits and deadlines; `acta explore <log.jsonl> --serve` serves the state over HTTP as a live page that updates itself, with the Agora board for decisions, waits and checkpoints; `acta backlog <log.jsonl>` reports the deposits still waiting for a verification entry. The log is the only input: every reading is a pure fold of the recorded transitions.
 
 ## Contributing
 
