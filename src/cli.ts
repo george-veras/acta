@@ -81,6 +81,7 @@ import {
   exploreSurfaceStamp,
 } from "./explore.ts";
 import { renderAgoraHtml } from "./agora-page.ts";
+import { renderDecisionsHtml } from "./decisions-page.ts";
 import { caminhosPage } from "./caminhos-page.ts";
 import { epicosPage } from "./epicos-page.ts";
 import { serveLog, type WriteRoute } from "./serve.ts";
@@ -194,6 +195,13 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
         "/agora": (logPath) => {
           const records = new Log(logPath).readAll();
           return { html: renderAgoraHtml(logPath, records, { answerPath }), entries: records.length };
+        },
+        // The decisions page: what awaits the owner first, the
+        // recent answers below, answering through the same
+        // endpoint the Agora uses (src/decisions-page.ts).
+        "/decisions": (logPath) => {
+          const records = new Log(logPath).readAll();
+          return { html: renderDecisionsHtml(logPath, records, { answerPath }), entries: records.length };
         },
         // The trails reading: caminhos.json beside the log, read
         // fresh per request, not the fold (src/caminhos-page.ts).
