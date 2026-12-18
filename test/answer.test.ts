@@ -225,3 +225,94 @@ test("the answering control: one button per declared option with the suggested m
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a config that requires answer evidence: the core refuses an answer without it, a cited chat message closes one decision, and the endpoint witnesses the tap on another", async () => {
+  const answered = config.transitions.decisionAnswered;
+  const input = answered.input as { required: string[]; properties: Record<string, unknown> };
+  const evidenceConfig = {
+    ...config,
+    transitions: {
+      ...config.transitions,
+      decisionAnswered: {
+        ...answered,
+        input: {
+          ...input,
+          required: [...input.required, "evidence"],
+          properties: {
+            ...input.properties,
+            evidence: {
+              type: "object",
+              required: ["source", "at", "words"],
+              additionalProperties: false,
+              properties: {
+                source: { type: "string", minLength: 1 },
+                at: { type: "string", minLength: 1 },
+                words: { type: "string", minLength: 1 },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  const dir = mkdtempSync(join(tmpdir(), "acta-answer-evidence-"));
+  const logPath = join(dir, "operation.jsonl");
+  const acta = new Acta(evidenceConfig, { logPath });
+  for (const payload of [VENUE, PRICING]) {
+    const step = await acta.propose("coordinator", "decisionDeclared", payload);
+    assert.ok(step.ok, JSON.stringify(step));
+  }
+  const server = serveLog(
+    logPath,
+    () => ({ html: "<p>root</p>", entries: 0 }),
+    0,
+    undefined,
+    undefined,
+    undefined,
+    { writes: { [ANSWER_PATH]: answerRoute(evidenceConfig, { now: () => new Date(ANSWER_AT) }) } },
+  );
+  if (!server.listening) await new Promise<void>((resolve) => server.once("listening", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    // The requirement bites at the core before the endpoint is involved.
+    const bare = await acta.propose("coordinator", "decisionAnswered", {
+      decision: "venue",
+      option: "hall",
+      answeredAt: ANSWER_AT,
+    });
+    assert.equal(bare.ok, false, "an answer without evidence is refused");
+    // The same transition accepts a chat message cited by the coordinator.
+    const cited = await acta.propose("coordinator", "decisionAnswered", {
+      decision: "pricing-tier",
+      option: "pro",
+      answeredAt: ANSWER_AT,
+      evidence: { source: "chat", at: ANSWER_AT, words: "Pro" },
+    });
+    assert.ok(cited.ok, JSON.stringify(cited));
+    // A client cannot forge the witness: the body takes decision and option only.
+    const forged = await answerPost(base, {
+      decision: "venue",
+      option: "hall",
+      evidence: { source: "chat", at: ANSWER_AT, words: "Town hall" },
+    });
+    assert.equal(forged.status, 400, forged.text);
+    // The tap itself is witnessed by the endpoint that saw it.
+    const sent = await answerPost(base, { decision: "venue", option: "hall" });
+    assert.equal(sent.status, 200, sent.text);
+    const records = new Log(logPath).readAll();
+    const last = records[records.length - 1];
+    assert.equal(last.transition, "decisionAnswered");
+    assert.deepEqual(last.payload, {
+      decision: "venue",
+      option: "hall",
+      answeredAt: ANSWER_AT,
+      evidence: { source: "Agora page (POST /agora/answer)", at: ANSWER_AT, words: "Town hall" },
+    });
+    const fold = new Acta(evidenceConfig, { logPath }).read("decisions").value as Decisions;
+    assert.equal(fold.open.length, 0, "both decisions closed, one by citation and one by witness");
+    assert.equal(fold.answered.length, 2);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

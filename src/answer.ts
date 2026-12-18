@@ -30,10 +30,17 @@ import type { WriteResult, WriteRoute } from "./serve.ts";
 // the panel's re-answer.
 //
 // The label: the panel saved the chosen option's label beside its
-// id. The decisions slice takes {decision, option, answeredAt} and
-// refuses any other property, and this front changes no guard, so
-// the label is not written; it stands in the declaration's options,
-// where the fold already carries it, and the response names it.
+// id. A config whose decisions slice requires answer evidence
+// (where the owner answered, the instant, and the words) gets it
+// from here, because this endpoint is the witness: the source is
+// this page, the instant is the server's stamp, and the words are
+// the declared label of the option the owner tapped. A config that
+// does not declare an evidence property keeps the older shape,
+// since its slice refuses any other property; there the label
+// stands in the declaration's options, where the fold already
+// carries it, and the response names it either way. The requirement
+// names evidence, never a surface: the same transition accepts a
+// chat message cited by the coordinator and a tap witnessed here.
 //
 // The local-only discipline, named plainly. The serve binds
 // 127.0.0.1 and nothing here changes the bind. The serve's
@@ -137,7 +144,17 @@ export function answerRoute(config: ActaConfig, options: { now?: () => Date } = 
       );
     }
     const answeredAt = now().toISOString();
-    const result = await acta.propose(ANSWER_SEAT, ANSWER_TRANSITION, { decision, option, answeredAt });
+    const input = config.transitions[ANSWER_TRANSITION].input as {
+      properties?: Record<string, unknown>;
+    };
+    const result = await acta.propose(ANSWER_SEAT, ANSWER_TRANSITION, {
+      decision,
+      option,
+      answeredAt,
+      ...(input.properties?.evidence
+        ? { evidence: { source: "Agora page (POST /agora/answer)", at: answeredAt, words: chosen.label } }
+        : {}),
+    });
     await acta.settle();
     if (!result.ok) return refusal(409, "core-refused", result.reason);
     // The proof the write happened: the log re-read and re-folded.
