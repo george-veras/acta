@@ -2,7 +2,31 @@ import type { Schema } from "./validate.ts";
 
 // A transition's guard: true admits the commit; a string refuses it
 // and the string is the reason, returned to the caller as data.
-export type Guard = (sliceValue: unknown, payload: unknown) => true | string;
+//
+// The third argument is the commit's context: the whole folded
+// state at the true tail, the seat proposing, the transition's
+// name and the version the proposal is judged against. A guard
+// that only ever sees its own slice cannot check a proof that
+// lives in another one, and a proof the guard cannot check is a
+// sentence, not a proof: discharging a dead task cites a missed
+// deposit deadline, and that record stands in the missed slice
+// while the task stands in the work slice. Guards written before
+// the context existed ignore it and behave exactly as before.
+// The state arrives as a copy, so a guard can read every slice
+// and write none of them; apply stays the one way a slice changes,
+// and it still receives only its own.
+export interface GuardContext {
+  state: Record<string, unknown>;
+  seat: string;
+  transition: string;
+  version: number;
+}
+
+export type Guard = (
+  sliceValue: unknown,
+  payload: unknown,
+  context: GuardContext,
+) => true | string;
 
 // A transition's apply: the only way a slice ever changes. Pure: it
 // receives the current slice value and the payload, and returns the

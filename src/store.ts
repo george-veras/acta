@@ -367,7 +367,12 @@ export class Acta {
     }
     const current = this.state[decl.slice];
     if (decl.guard) {
-      const verdict = decl.guard(structuredClone(current), structuredClone(payload));
+      const verdict = decl.guard(structuredClone(current), structuredClone(payload), {
+        state: structuredClone(this.state),
+        seat,
+        transition: transitionName,
+        version: this.version,
+      });
       if (verdict !== true) return { ok: false, reason: `guard refused: ${verdict}` };
     }
     // The stamp is fixed before apply sees it, so the record that

@@ -106,6 +106,10 @@ function board(records) {
         const prior = tasks.get(payload.task);
         if (prior) { prior.status = "deposited"; prior.depositedVersion = record.version; }
       }
+      if (record.transition === "workDischarged" && typeof payload.task === "string") {
+        const prior = tasks.get(payload.task);
+        if (prior && prior.status === "open") prior.status = "discharged";
+      }
       if (record.transition === "actRecorded" && typeof payload.front === "string") {
         const front = frontOf(payload.front);
         const kind = typeof payload.kind === "string" ? payload.kind : "act";

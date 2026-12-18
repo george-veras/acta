@@ -3,6 +3,7 @@ export {
   defineActa,
   type ActaConfig,
   type Guard,
+  type GuardContext,
   type Apply,
   type ApplyMeta,
   type EffectDecl,

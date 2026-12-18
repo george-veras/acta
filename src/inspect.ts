@@ -73,7 +73,7 @@ export interface InspectedLanding {
 
 export type InspectedVerdict = "verified" | "failed" | "pending" | "not-deposited";
 
-export type InspectedWorkStatus = "declared" | "deposited" | "recorded";
+export type InspectedWorkStatus = "declared" | "deposited" | "recorded" | "discharged";
 
 export interface InspectedWork {
   task: string | null;
@@ -89,6 +89,9 @@ export interface InspectedWork {
   declaredAt?: string;
   closedSeq?: number;
   closedAt?: string;
+  outcome?: string;
+  completedBy?: string;
+  reason?: string;
 }
 
 export interface InspectedCheckpointHit {
@@ -300,10 +303,13 @@ export function foldLog(
     } else if (
       record.transition === "workDeclared" ||
       record.transition === "workDeposited" ||
+      record.transition === "workDischarged" ||
       record.transition === "actRecorded"
     ) {
       // Work records: a declaration opens a task, a deposit
-      // closes it with the artifact delivered, and an act is a
+      // closes it with the artifact delivered, a discharge closes
+      // it as dead (superseded by a named successor, or abandoned
+      // under its own name, never as done), and an act is a
       // single closed record. The fold keeps the first
       // declaration of a task and the first deposit that closes
       // it, as it does for deposits and landings; a deposit
@@ -352,6 +358,17 @@ export function foldLog(
             entry.closedSeq = record.seq;
             entry.closedAt = record.at;
           }
+        }
+      } else if (record.transition === "workDischarged") {
+        const task = stringField(record.payload, "task");
+        const entry = task ? workByTask.get(task) : undefined;
+        if (entry && entry.status === "declared") {
+          entry.status = "discharged";
+          entry.outcome = stringField(record.payload, "outcome");
+          entry.completedBy = stringField(record.payload, "completedBy");
+          entry.reason = stringField(record.payload, "reason");
+          entry.closedSeq = record.seq;
+          entry.closedAt = record.at;
         }
       } else {
         const entry: InspectedWork = {
