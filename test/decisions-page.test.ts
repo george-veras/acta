@@ -1,13 +1,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { LogRecord } from "../src/log.ts";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   BOARD_SCRIPT,
   ageOf,
   decisionBoard,
+  historyFacets,
+  historyHtml,
+  historyMatches,
+  historyRows,
+  historySummaryHtml,
   openBlockHtml,
+  readDecisionsArchive,
   recentBlockHtml,
   renderDecisionsHtml,
+  type DecisionsArchive,
 } from "../src/decisions-page.ts";
 
 // The decisions page: what awaits the owner first, whole, and
@@ -125,4 +135,135 @@ test("the page renders its first paint on the server, read-only", () => {
   assert.match(html, /The older question, whole\?/);
   assert.match(html, /Option B, as tapped/);
   assert.match(html, /name="viewport"/);
+});
+
+// The complete history: every answered decision below the queue,
+// the frozen archive carrying only what an import left behind.
+
+const ARCHIVE: DecisionsArchive = {
+  path: "/tmp/decisions-archive.json",
+  status: "ok",
+  reason: null,
+  frozenAt: "2026-12-13T00:15:13Z",
+  sourceFile: "painel-arquivo-2026-12-12.json",
+  sourceSha256: "f3ad28d4379c5bf0affe87dabd5359771b4cbff0ad6328898830e7345fd0dc7b",
+  sourceDescription: "the old panel, read whole",
+  note: "Frozen complement, never written by the serve.",
+  earlierHistory: {
+    asOf: "2026-12-18",
+    label: "Company decision map",
+    where: "company-decision-map.md, mirrored in Notion",
+    note: "A distilled timeline from May 2026.",
+  },
+  decisions: [
+    {
+      slug: "answered-one",
+      title: "The one already answered?",
+      context: "O contexto inteiro da decisão, com acento.",
+      area: "Operação do time",
+      waitingSince: "2026-11-04T08:15:21.298Z",
+      answeredAt: "2026-12-18T12:15:00-07:00",
+      chosenOptionId: "b",
+      chosenOptionLabel: "Option B",
+      linkedFrontId: "frente-x",
+      expectativa: "A escolha destrava a frente.",
+      desfecho: { fonte: "PR 1 MERGED", lidoEm: "2026-12-09T19:43:03Z" },
+      dataRevisao: { data: "2026-12-15", motivo: null },
+      options: [
+        { id: "a", label: "Option A", suggestion: true },
+        { id: "b", label: "Option B", suggestion: false },
+      ],
+    },
+    {
+      slug: "never-imported",
+      title: "A decision the import missed?",
+      context: "Only the archive knows it.",
+      area: "Brasil",
+      waitingSince: "2026-11-01T00:00:00Z",
+      answeredAt: "2026-11-02T00:00:00Z",
+      chosenOptionId: "sim",
+      chosenOptionLabel: "Sim, seguir",
+      options: [{ id: "sim", label: "Sim, seguir", suggestion: true }],
+    },
+  ],
+};
+
+test("the history reconciles log and archive, naming each row's provenance", () => {
+  const rows = historyRows(decisionBoard(LOG).answered, ARCHIVE);
+  assert.equal(rows.length, 2);
+  const imported = rows.find((r) => r.decision === "answered-one")!;
+  assert.equal(imported.provenance, "panel");
+  assert.equal(imported.area, "Operação do time");
+  assert.equal(imported.chosenId, "b");
+  // The log decides the question and the choice; the archive
+  // only fills what the import left behind.
+  assert.equal(imported.question, "The one already answered?");
+  const only = rows.find((r) => r.decision === "never-imported")!;
+  assert.equal(only.provenance, "archive-only");
+  // The original day orders the history, not the import seq.
+  assert.equal(rows[0].decision, "answered-one");
+  const summary = historySummaryHtml(rows, ARCHIVE);
+  assert.match(summary, /2 answered decisions/);
+  assert.match(summary, /1 imported from the old panel, 0 born in the log, 1 only in the archive/);
+  assert.match(summary, /Frozen complement/);
+  assert.match(summary, /Before the cards/);
+  assert.match(summary, /company-decision-map\.md/);
+});
+
+test("without an archive the history still stands from the log alone", () => {
+  const rows = historyRows(decisionBoard(LOG).answered, null);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].provenance, "log");
+  assert.match(historySummaryHtml(rows, null), /No frozen archive/);
+});
+
+test("search folds accents and the facets carry area and period", () => {
+  const rows = historyRows(decisionBoard(LOG).answered, ARCHIVE);
+  const imported = rows.find((r) => r.decision === "answered-one")!;
+  assert.equal(historyMatches(imported, { text: "decisao acento", area: "", month: "", provenance: "" }), true);
+  assert.equal(historyMatches(imported, { text: "inexistente", area: "", month: "", provenance: "" }), false);
+  assert.equal(historyMatches(imported, { text: "", area: "Brasil", month: "", provenance: "" }), false);
+  assert.equal(historyMatches(imported, { text: "", area: "", month: "2026-12", provenance: "panel" }), true);
+  assert.deepEqual(historyFacets(rows).months, ["2026-12", "2026-11"]);
+  assert.ok(historyFacets(rows).areas.includes("Brasil"));
+});
+
+test("a history row shows the original day, every option and the choice", () => {
+  const html = historyHtml(historyRows(decisionBoard(LOG).answered, ARCHIVE));
+  assert.match(html, /2026-12-18T12:15:00-07:00/);
+  assert.match(html, /imported from the old panel/);
+  assert.match(html, /Chosen: <strong>Option B<\/strong>/);
+  assert.match(html, /Option A/);
+  assert.match(html, /the import, not the day the decision was made/);
+  assert.match(html, /Expectation recorded on the panel/);
+  assert.match(html, /PR 1 MERGED/);
+});
+
+test("the archive reader names missing and refused files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-archive-"));
+  assert.equal(readDecisionsArchive(join(dir, "nope.json")).status, "missing");
+  const bad = join(dir, "bad.json");
+  writeFileSync(bad, "{ not json");
+  const refused = readDecisionsArchive(bad);
+  assert.equal(refused.status, "refused");
+  assert.match(refused.reason ?? "", /JSON/);
+  const good = join(dir, "decisions-archive.json");
+  writeFileSync(good, JSON.stringify({ frozenAt: "2026-12-13T00:15:13Z", decisions: [] }));
+  assert.equal(readDecisionsArchive(good).status, "ok");
+});
+
+test("the page keeps the queue first and folds the history below it", () => {
+  const html = renderDecisionsHtml("/tmp/operation.jsonl", LOG, {
+    answerPath: "/agora/answer",
+    archive: ARCHIVE,
+  });
+  assert.ok(html.indexOf("Awaiting you") < html.indexOf("Recently answered"));
+  assert.ok(html.indexOf("Recently answered") < html.indexOf("Complete history (2 answered decisions)"));
+  assert.match(html, /<details class="dp-history"/);
+  assert.doesNotMatch(html, /<details class="dp-history" open/);
+  // First paint carries the whole history and the controls.
+  assert.match(html, /A decision the import missed\?/);
+  assert.match(html, /id="dp-q"/);
+  assert.match(html, /All areas/);
+  assert.match(html, /2 of 2 answered decisions shown/);
 });

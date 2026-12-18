@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { LogRecord } from "./log.ts";
 import { LIVE_CLOCK_SCRIPT } from "./live-clock.ts";
 import { surfaceStampOfPage } from "./explore.ts";
@@ -14,6 +16,30 @@ import { surfaceStampOfPage } from "./explore.ts";
 // its options with the suggestion marked. Below, the recent
 // answers, so a choice already made never reads as a choice
 // still owed.
+//
+// Below the recent answers stands the complete history, every
+// answered decision the log holds, searchable and filterable,
+// folded shut so it never buries the queue. It exists because
+// the owner read the new page on 2026-12-18 and asked whether
+// the old panel's history had been thrown away: it had not (the
+// 2026-12-12 import carried all 366 panel decisions into the
+// log, question, options, suggestion, choice and original
+// answeredAt exact), but a page showing twenty answers hides a
+// history as effectively as losing it.
+//
+// The import did not carry everything. Context, area,
+// waitingSince and the linked front, plus the outcome,
+// expectation and review date recorded on a few decisions,
+// stayed in the frozen panel archive. The page reads that
+// archive as a named complement (decisions-archive.json beside
+// the log, the epicos.json convention) rather than rewriting
+// the log to pretend those fields arrived with it: the log
+// stays the live source for which decisions exist and what was
+// chosen, the archive is frozen and dated and the serve never
+// writes it, and the page says on its face which is which and
+// where each row came from. A decision found only in the
+// archive would still stand in the history, named as such, so
+// the reconciliation can never silently drop one.
 //
 // Nothing here is a second source. The board derives from the
 // records alone, folded fresh on every request and kept live by
@@ -46,7 +72,14 @@ export interface BoardOpen {
 export interface BoardAnswered {
   decision: string;
   question: string;
+  detail: string;
+  options: BoardOption[];
+  suggested: string | null;
+  declaredAt: string;
+  declaredSeq: number;
   option: string;
+  optionLabel: string;
+  words: string;
   label: string;
   answeredAt: string;
   answeredSeq: number;
@@ -57,11 +90,15 @@ export interface BoardAnswered {
 export interface DecisionBoard {
   open: BoardOpen[];
   recent: BoardAnswered[];
+  // Every answered decision in the log, newest answer first by
+  // seq; the history re-sorts by the original answeredAt, since
+  // an imported decision's seq is its import, not its day.
+  answered: BoardAnswered[];
 }
 
-// How many answers the page keeps in sight. The log holds the
-// whole history; the page holds enough of it that a choice made
-// this week is still findable without the explorer.
+// How many answers the page keeps in sight above the history:
+// enough that a choice made this week is findable at a glance,
+// while the complete history stands folded below.
 export const RECENT_ANSWERS = 20;
 
 function asRecord(payload: unknown): Record<string, unknown> | null {
@@ -117,7 +154,14 @@ export function decisionBoard(records: LogRecord[]): DecisionBoard {
       answered.set(id, {
         decision: id,
         question: declaration?.question ?? "",
+        detail: declaration?.detail ?? "",
+        options: declaration?.options ?? [],
+        suggested: declaration?.suggested ?? null,
+        declaredAt: declaration?.declaredAt ?? "",
+        declaredSeq: declaration?.declaredSeq ?? 0,
         option,
+        optionLabel: declaredLabel,
+        words,
         // The owner's own words when the evidence carries them,
         // the declared label otherwise; never a bare id alone
         // when the log knows better.
@@ -135,13 +179,13 @@ export function decisionBoard(records: LogRecord[]): DecisionBoard {
       }
     }
   }
+  const all = [...answered.values()].sort((a, b) => b.answeredSeq - a.answeredSeq);
   return {
     open: [...open.values()].sort(
       (a, b) => a.declaredAt.localeCompare(b.declaredAt) || a.declaredSeq - b.declaredSeq,
     ),
-    recent: [...answered.values()]
-      .sort((a, b) => b.answeredSeq - a.answeredSeq)
-      .slice(0, RECENT_ANSWERS),
+    recent: all.slice(0, RECENT_ANSWERS),
+    answered: all,
   };
 }
 
@@ -276,7 +320,14 @@ function decisionBoard(records) {
       answered.set(id, {
         decision: id,
         question: declaration ? declaration.question : "",
+        detail: declaration ? declaration.detail : "",
+        options: declaration ? declaration.options : [],
+        suggested: declaration ? declaration.suggested : null,
+        declaredAt: declaration ? declaration.declaredAt : "",
+        declaredSeq: declaration ? declaration.declaredSeq : 0,
         option,
+        optionLabel: found ? found.label : "",
+        words,
         label: words || (found ? found.label : "") || option,
         answeredAt: typeof payload.answeredAt === "string" ? payload.answeredAt : record.at,
         answeredSeq: record.seq,
@@ -289,9 +340,11 @@ function decisionBoard(records) {
       if (prior) prior.outcome = record.transition === "decisionExecuted" ? "executed" : "discharged";
     }
   }
+  const all = [...answered.values()].sort((a, b) => b.answeredSeq - a.answeredSeq);
   return {
     open: [...open.values()].sort((a, b) => a.declaredAt.localeCompare(b.declaredAt) || a.declaredSeq - b.declaredSeq),
-    recent: [...answered.values()].sort((a, b) => b.answeredSeq - a.answeredSeq).slice(0, RECENT_ANSWERS),
+    recent: all.slice(0, RECENT_ANSWERS),
+    answered: all,
   };
 }
 function ageOf(instant, now) {
@@ -345,8 +398,355 @@ function recentBlockHtml(recent) {
 }
 `;
 
+// ----------------------------------------------------------------
+// The frozen archive beside the log.
+//
+// Shape: { kind: "acta-decisions-archive", version: 1, frozenAt,
+// sourceFile, sourceSha256, sourceDescription, note,
+// earlierHistory: { asOf, label, where, note } | null, decisions }
+// where decisions is the old panel's answered list verbatim, each
+// entry carrying slug, title, context, area, options,
+// chosenOptionId, chosenOptionLabel, answeredAt, waitingSince
+// and, where the panel recorded them, linkedFrontId, desfecho,
+// expectativa and dataRevisao. The file is written once, by hand,
+// from the panel archive it names by sha256; the serve only reads
+// it, fresh on every request, and a missing or malformed file
+// renders its named state while the log's own history still
+// stands.
+
+export interface DecisionsArchive {
+  path: string;
+  status: "ok" | "missing" | "refused";
+  reason: string | null;
+  frozenAt: string;
+  sourceFile: string;
+  sourceSha256: string;
+  sourceDescription: string;
+  note: string;
+  earlierHistory: { asOf: string; label: string; where: string; note: string } | null;
+  decisions: unknown[];
+}
+
+export const DECISIONS_ARCHIVE_FILE = "decisions-archive.json";
+
+export function decisionsArchivePathOf(logPath: string): string {
+  return join(dirname(logPath), DECISIONS_ARCHIVE_FILE);
+}
+
+export function readDecisionsArchive(path: string): DecisionsArchive {
+  const blank = {
+    path,
+    frozenAt: "",
+    sourceFile: "",
+    sourceSha256: "",
+    sourceDescription: "",
+    note: "",
+    earlierHistory: null,
+    decisions: [] as unknown[],
+  };
+  if (!existsSync(path)) return { ...blank, status: "missing", reason: null };
+  const refused = (reason: string): DecisionsArchive => ({ ...blank, status: "refused", reason });
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch (caught) {
+    return refused(
+      "the file cannot be read as JSON: " + (caught instanceof Error ? caught.message : String(caught)),
+    );
+  }
+  const bag = asRecord(parsed);
+  if (!bag) return refused("the file is not an object");
+  if (!Array.isArray(bag.decisions)) return refused("the file carries no decisions list");
+  if (typeof bag.frozenAt !== "string" || !bag.frozenAt) {
+    return refused("the file names no frozenAt, so its age cannot be read on its face");
+  }
+  const text = (value: unknown): string => (typeof value === "string" ? value : "");
+  const earlier = asRecord(bag.earlierHistory);
+  return {
+    path,
+    status: "ok",
+    reason: null,
+    frozenAt: bag.frozenAt,
+    sourceFile: text(bag.sourceFile),
+    sourceSha256: text(bag.sourceSha256),
+    sourceDescription: text(bag.sourceDescription),
+    note: text(bag.note),
+    earlierHistory: earlier
+      ? {
+          asOf: text(earlier.asOf),
+          label: text(earlier.label),
+          where: text(earlier.where),
+          note: text(earlier.note),
+        }
+      : null,
+    decisions: bag.decisions,
+  };
+}
+
+// The history derivation and rendering, written once as the script
+// text the page embeds; the server compiles and runs the same text
+// for the first paint, the epicos-page discipline, so the two
+// paints cannot drift. It leans on dpEsc and dpAsRecord from
+// BOARD_SCRIPT, which always rides before it.
+export const HISTORY_SCRIPT = `
+function dpText(value) { return typeof value === "string" ? value : ""; }
+function dpFold(text) {
+  return String(text || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").toLowerCase();
+}
+function dpFieldText(value) {
+  if (typeof value === "string") return value;
+  const bag = dpAsRecord(value);
+  if (!bag) return "";
+  return Object.keys(bag)
+    .filter((k) => bag[k] !== null && bag[k] !== undefined && bag[k] !== "")
+    .map((k) => k + ": " + String(bag[k]))
+    .join(" \\u00b7 ");
+}
+function dpHistoryRows(answered, archive) {
+  const frozen = new Map();
+  const list = archive && archive.status === "ok" && Array.isArray(archive.decisions) ? archive.decisions : [];
+  for (const item of list) {
+    const entry = dpAsRecord(item);
+    if (entry && typeof entry.slug === "string" && entry.slug) frozen.set(entry.slug, entry);
+  }
+  const rows = [];
+  const seen = new Set();
+  function finish(row) {
+    row.month = /^\\d{4}-\\d{2}/.test(row.answeredAt) ? row.answeredAt.slice(0, 7) : "";
+    row.search = dpFold([
+      row.decision, row.question, row.context, row.detail, row.area, row.chosenId,
+      row.chosenLabel, row.words, row.answeredAt, row.linkedFrontId, row.expectativa,
+      row.desfecho, row.options.map((o) => o.id + " " + o.label).join(" "),
+    ].join("\\n"));
+    rows.push(row);
+  }
+  function frozenFields(entry) {
+    if (!entry) return { context: "", area: "", waitingSince: "", linkedFrontId: "", expectativa: "", desfecho: "", dataRevisao: "" };
+    return {
+      context: dpText(entry.context),
+      area: dpText(entry.area),
+      waitingSince: dpText(entry.waitingSince),
+      linkedFrontId: dpText(entry.linkedFrontId),
+      expectativa: dpText(entry.expectativa),
+      desfecho: dpFieldText(entry.desfecho),
+      dataRevisao: dpFieldText(entry.dataRevisao),
+    };
+  }
+  for (const d of answered) {
+    seen.add(d.decision);
+    const entry = frozen.get(d.decision) || null;
+    finish(Object.assign(frozenFields(entry), {
+      decision: d.decision,
+      question: d.question || (entry ? dpText(entry.title) : ""),
+      detail: d.detail,
+      options: d.options.map((o) => ({ id: o.id, label: o.label, suggested: o.id === d.suggested })),
+      chosenId: d.option,
+      chosenLabel: d.optionLabel || (entry ? dpText(entry.chosenOptionLabel) : "") || d.option,
+      words: d.words,
+      answeredAt: d.answeredAt,
+      declaredSeq: d.declaredSeq,
+      declaredAt: d.declaredAt,
+      answeredSeq: d.answeredSeq,
+      source: d.source,
+      // The fold calls every answer without an execution record
+      // awaiting execution, which is true of a log-born decision
+      // and not a claim this page may make about an imported one:
+      // the panel's executions happened before the log existed.
+      outcome: entry && d.outcome === "awaiting execution" ? "" : d.outcome,
+      provenance: entry ? "panel" : "log",
+      provenanceLabel: entry ? "imported from the old panel" : "born in the log",
+    }));
+  }
+  for (const [slug, entry] of frozen) {
+    if (seen.has(slug)) continue;
+    const options = (Array.isArray(entry.options) ? entry.options : [])
+      .map((item) => dpAsRecord(item))
+      .filter((o) => o && typeof o.id === "string" && o.id)
+      .map((o) => ({ id: o.id, label: dpText(o.label) || o.id, suggested: o.suggestion === true }));
+    finish(Object.assign(frozenFields(entry), {
+      decision: slug,
+      question: dpText(entry.title),
+      detail: "",
+      options,
+      chosenId: dpText(entry.chosenOptionId),
+      chosenLabel: dpText(entry.chosenOptionLabel) || dpText(entry.chosenOptionId),
+      words: "",
+      answeredAt: dpText(entry.answeredAt),
+      declaredSeq: 0,
+      declaredAt: "",
+      answeredSeq: 0,
+      source: "",
+      outcome: "",
+      provenance: "archive-only",
+      provenanceLabel: "only in the frozen archive, not in the log",
+    }));
+  }
+  // The original day decides the order, newest first; an imported
+  // decision's seq says when it was imported, never when it was made.
+  rows.sort((a, b) => b.answeredAt.localeCompare(a.answeredAt) || b.answeredSeq - a.answeredSeq);
+  return rows;
+}
+function dpHistoryMatches(row, filter) {
+  if (filter.area && (filter.area === "__none" ? row.area : row.area !== filter.area)) return false;
+  if (filter.month && row.month !== filter.month) return false;
+  if (filter.provenance && row.provenance !== filter.provenance) return false;
+  const terms = dpFold(filter.text).split(/\\s+/).filter(Boolean);
+  return terms.every((term) => row.search.includes(term));
+}
+function dpHistoryFacets(rows) {
+  const areas = [...new Set(rows.map((r) => r.area).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const months = [...new Set(rows.map((r) => r.month).filter(Boolean))].sort().reverse();
+  return { areas, months, hasNoArea: rows.some((r) => !r.area) };
+}
+function dpHistoryRowHtml(d) {
+  const meta = [
+    d.area || "no area recorded",
+    d.decision,
+    d.answeredSeq ? "answered seq " + d.answeredSeq : "",
+    d.outcome,
+    d.source,
+  ].filter(Boolean).join(" \\u00b7 ");
+  const record = [
+    d.context ? '<p class="dp-detail">' + dpEsc(d.context) + "</p>" : "",
+    d.detail ? '<p class="dp-detail">' + dpEsc(d.detail) + "</p>" : "",
+    d.expectativa ? '<p class="dp-note"><strong>Expectation recorded on the panel:</strong> ' + dpEsc(d.expectativa) + "</p>" : "",
+    d.desfecho ? '<p class="dp-note"><strong>Outcome recorded on the panel:</strong> ' + dpEsc(d.desfecho) + "</p>" : "",
+    d.dataRevisao ? '<p class="dp-note"><strong>Review date:</strong> ' + dpEsc(d.dataRevisao) + "</p>" : "",
+    d.waitingSince ? '<p class="meta">waiting since ' + dpEsc(d.waitingSince) + "</p>" : "",
+    d.declaredSeq ? '<p class="meta">declared seq ' + d.declaredSeq + (d.declaredAt ? " at " + dpEsc(d.declaredAt) : "")
+      + (d.provenance === "panel" ? " (the import, not the day the decision was made)" : "") + "</p>" : "",
+    d.linkedFrontId ? '<p class="meta">linked front: ' + dpEsc(d.linkedFrontId) + "</p>" : "",
+  ].join("");
+  return '<article class="dp-hist" data-decision="' + dpEsc(d.decision) + '" data-state="history"'
+    + ' data-provenance="' + dpEsc(d.provenance) + '" data-area="' + dpEsc(d.area) + '" data-month="' + dpEsc(d.month) + '">'
+    + '<p class="meta"><strong>' + dpEsc(d.answeredAt) + '</strong> <span class="chip">' + dpEsc(d.provenanceLabel) + "</span></p>"
+    + '<p class="dp-question">' + dpEsc(d.question) + "</p>"
+    + '<p class="dp-chosen">Chosen: <strong>' + dpEsc(d.chosenLabel) + "</strong>"
+    + ' <span class="meta">(' + dpEsc(d.chosenId) + ")</span>"
+    + (d.words && d.words !== d.chosenLabel ? '<br><span class="meta">in your words: ' + dpEsc(d.words) + "</span>" : "")
+    + "</p>"
+    + (d.options.length
+      ? '<ul class="dp-options">' + d.options.map((o) =>
+          '<li' + (o.id === d.chosenId ? ' class="dp-was-chosen"' : "") + ">" + dpEsc(o.label)
+          + (o.id === d.chosenId ? ' <span class="dp-tag">chosen</span>' : "")
+          + (o.suggested ? ' <span class="dp-tag">suggested</span>' : "")
+          + ' <span class="meta">(' + dpEsc(o.id) + ")</span></li>").join("") + "</ul>"
+      : "")
+    + '<p class="meta">' + dpEsc(meta) + "</p>"
+    + (record ? "<details><summary>Context and record</summary>" + record + "</details>" : "")
+    + "</article>";
+}
+function dpHistoryHtml(rows) {
+  if (!rows.length) return '<p class="empty">No answered decision matches this search.</p>';
+  return rows.map(dpHistoryRowHtml).join("");
+}
+function dpHistorySummaryHtml(rows, archive) {
+  const panel = rows.filter((r) => r.provenance === "panel").length;
+  const born = rows.filter((r) => r.provenance === "log").length;
+  const only = rows.filter((r) => r.provenance === "archive-only").length;
+  const discharged = rows.filter((r) => r.outcome === "discharged").length;
+  const days = rows.map((r) => r.answeredAt).filter(Boolean).sort();
+  let html = "<p>" + rows.length + " answered decisions, "
+    + (days.length ? "from " + dpEsc(days[0].slice(0, 10)) + " to " + dpEsc(days[days.length - 1].slice(0, 10)) + ": " : "")
+    + panel + " imported from the old panel, " + born + " born in the log"
+    + (discharged ? " (" + discharged + " of the log's discharged, kept here so the count reconciles)" : "")
+    + ", " + only + " only in the archive. The log above is the live source for which decisions exist and what was chosen.</p>";
+  if (!archive || archive.status === "missing") {
+    html += '<p class="meta">No frozen archive stands beside the log'
+      + (archive && archive.path ? " (" + dpEsc(archive.path) + ")" : "")
+      + ", so the context and area an import did not carry cannot be shown here.</p>";
+  } else if (archive.status === "refused") {
+    html += '<p class="meta">The frozen archive at ' + dpEsc(archive.path) + " was refused: " + dpEsc(archive.reason || "") + "</p>";
+  } else {
+    html += '<p class="meta">Frozen complement: ' + dpEsc(archive.path) + ", frozen " + dpEsc(archive.frozenAt)
+      + (archive.sourceFile ? ", from " + dpEsc(archive.sourceFile) : "")
+      + (archive.sourceSha256 ? " (sha256 " + dpEsc(archive.sourceSha256.slice(0, 16)) + "\\u2026)" : "")
+      + ". It is never written by this serve; it only carries what the import left behind, and nothing in it enters the log pretending it happened today.</p>";
+    if (archive.note) html += '<p class="meta">' + dpEsc(archive.note) + "</p>";
+    if (archive.earlierHistory) {
+      const e = archive.earlierHistory;
+      html += '<p class="meta"><strong>Before the cards:</strong> ' + dpEsc(e.label)
+        + (e.asOf ? " (as read " + dpEsc(e.asOf) + ")" : "") + ". " + dpEsc(e.note)
+        + "<br>Where it lives: " + dpEsc(e.where) + "</p>";
+    }
+  }
+  return html;
+}
+`;
+
+export interface HistoryRow {
+  decision: string;
+  question: string;
+  detail: string;
+  context: string;
+  area: string;
+  month: string;
+  options: { id: string; label: string; suggested: boolean }[];
+  chosenId: string;
+  chosenLabel: string;
+  words: string;
+  answeredAt: string;
+  provenance: string;
+  provenanceLabel: string;
+  outcome: string;
+  [key: string]: unknown;
+}
+
+interface HistoryForm {
+  dpHistoryRows: (answered: BoardAnswered[], archive: DecisionsArchive | null) => HistoryRow[];
+  dpHistoryHtml: (rows: HistoryRow[]) => string;
+  dpHistorySummaryHtml: (rows: HistoryRow[], archive: DecisionsArchive | null) => string;
+  dpHistoryMatches: (
+    row: HistoryRow,
+    filter: { text: string; area: string; month: string; provenance: string },
+  ) => boolean;
+  dpHistoryFacets: (rows: HistoryRow[]) => { areas: string[]; months: string[]; hasNoArea: boolean };
+}
+
+let compiledHistory: HistoryForm | null = null;
+function historyForm(): HistoryForm {
+  if (!compiledHistory) {
+    compiledHistory = new Function(
+      `${BOARD_SCRIPT}\n${HISTORY_SCRIPT}\nreturn { dpHistoryRows, dpHistoryHtml, dpHistorySummaryHtml, dpHistoryMatches, dpHistoryFacets };`,
+    )() as HistoryForm;
+  }
+  return compiledHistory;
+}
+
+export function historyRows(
+  answered: BoardAnswered[],
+  archive: DecisionsArchive | null,
+): HistoryRow[] {
+  return historyForm().dpHistoryRows(answered, archive);
+}
+
+export function historyHtml(rows: HistoryRow[]): string {
+  return historyForm().dpHistoryHtml(rows);
+}
+
+export function historySummaryHtml(rows: HistoryRow[], archive: DecisionsArchive | null): string {
+  return historyForm().dpHistorySummaryHtml(rows, archive);
+}
+
+export function historyMatches(
+  row: HistoryRow,
+  filter: { text: string; area: string; month: string; provenance: string },
+): boolean {
+  return historyForm().dpHistoryMatches(row, filter);
+}
+
+export function historyFacets(rows: HistoryRow[]): { areas: string[]; months: string[]; hasNoArea: boolean } {
+  return historyForm().dpHistoryFacets(rows);
+}
+
+function optionsHtml(values: string[], extra: string): string {
+  return extra + values.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+}
+
+
 export interface DecisionsPageOptions {
   answerPath?: string | null;
+  archive?: DecisionsArchive | null;
 }
 
 export function renderDecisionsHtml(
@@ -355,8 +755,51 @@ export function renderDecisionsHtml(
   options: DecisionsPageOptions = {},
 ): string {
   const answer = options.answerPath ?? null;
-  const data = JSON.stringify({ logPath, records, answer }).replaceAll("<", "\\u003c");
+  const archive = options.archive ?? null;
+  const data = JSON.stringify({ logPath, records, answer, archive }).replaceAll("<", "\\u003c");
   const script = `${BOARD_SCRIPT}
+${HISTORY_SCRIPT}
+let dpRows = [];
+function dpFilter() {
+  return {
+    text: document.getElementById("dp-q").value || "",
+    area: document.getElementById("dp-area").value || "",
+    month: document.getElementById("dp-month").value || "",
+    provenance: document.getElementById("dp-prov").value || "",
+  };
+}
+function dpFillSelect(id, values, keep) {
+  const el = document.getElementById(id);
+  const first = el.options.length ? el.options[0].outerHTML : "";
+  const extra = id === "dp-area" && dpHistoryFacets(dpRows).hasNoArea
+    ? '<option value="__none">(no area recorded)</option>' : "";
+  el.innerHTML = first + extra + values.map((v) => '<option value="' + dpEsc(v) + '">' + dpEsc(v) + "</option>").join("");
+  el.value = [...el.options].some((o) => o.value === keep) ? keep : "";
+}
+function dpApplyFilter() {
+  const shown = dpRows.filter((row) => dpHistoryMatches(row, dpFilter()));
+  document.getElementById("dp-history-list").innerHTML = dpHistoryHtml(shown);
+  document.getElementById("dp-history-count").textContent =
+    shown.length + " of " + dpRows.length + " answered decisions shown";
+}
+function dpRenderHistory(board) {
+  const keep = dpFilter();
+  dpRows = dpHistoryRows(board.answered, DATA.archive || null);
+  const facets = dpHistoryFacets(dpRows);
+  dpFillSelect("dp-area", facets.areas, keep.area);
+  dpFillSelect("dp-month", facets.months, keep.month);
+  document.getElementById("dp-history-summary").innerHTML = dpHistorySummaryHtml(dpRows, DATA.archive || null);
+  document.getElementById("dp-history-title").textContent =
+    "Complete history (" + dpRows.length + " answered decisions)";
+  dpApplyFilter();
+}
+for (const id of ["dp-q", "dp-area", "dp-month", "dp-prov"]) {
+  const el = document.getElementById(id);
+  if (el && typeof el.addEventListener === "function") {
+    el.addEventListener("input", dpApplyFilter);
+    el.addEventListener("change", dpApplyFilter);
+  }
+}
 function render(records) {
   const board = decisionBoard(records);
   document.getElementById("entries-line").textContent =
@@ -364,6 +807,7 @@ function render(records) {
     + " \\u00b7 " + board.open.length + (board.open.length === 1 ? " decision awaits you" : " decisions await you");
   document.getElementById("dp-open").innerHTML = openBlockHtml(board.open, DATA.answer || null, Date.now());
   document.getElementById("dp-recent").innerHTML = recentBlockHtml(board.recent);
+  dpRenderHistory(board);
 }
 document.getElementById("dp-answer-line").textContent = DATA.answer
   ? "Tap an option to answer: the serve writes decisionAnswered to the log through the core, under the coordinator seat, and witnesses the tap. Once written, the answer stands and cannot be changed here."
@@ -453,6 +897,19 @@ ${LIVE_CLOCK_SCRIPT}startLiveClock({
   .dp-options { margin: 0; padding-left: 1.2rem; }
   .dp-was { color: #555; font-size: 0.85rem; }
   nav a { color: #333; }
+  .dp-hist { border-bottom: 1px solid #d8d8d2; padding: 0.8rem 0; }
+  .dp-hist .meta { overflow-wrap: anywhere; }
+  .dp-hist .dp-question { font-size: 0.98rem; margin: 0.3rem 0; }
+  .dp-chosen { margin: 0.3rem 0; }
+  .dp-options li.dp-was-chosen { background: #e4f0e2; }
+  .dp-note { font-size: 0.88rem; }
+  .dp-controls { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.7rem 0; }
+  .dp-controls input, .dp-controls select { font: inherit; font-size: 0.92rem;
+    padding: 0.55rem 0.6rem; border: 1px solid #bdbdb2; background: #fff; max-width: 100%; }
+  .dp-controls input { flex: 1 1 14rem; }
+  details.dp-history > summary { cursor: pointer; font-weight: 600; font-size: 1rem;
+    padding: 0.6rem 0; }
+  .dp-hist details summary { cursor: pointer; color: #555; font-size: 0.85rem; }
 </style>
 </head>
 <body>
@@ -466,6 +923,19 @@ ${LIVE_CLOCK_SCRIPT}startLiveClock({
 <noscript><p class="meta">Answering needs scripting: with it off, this page renders every open decision and its options, read-only.</p></noscript>
 <div id="dp-open"></div></section>
 <section class="panel"><h2>Recently answered</h2><div id="dp-recent"></div></section>
+<section class="panel"><details class="dp-history" id="dp-history">
+<summary id="dp-history-title">Complete history</summary>
+<div id="dp-history-summary"></div>
+<div class="dp-controls">
+<input id="dp-q" type="search" placeholder="Search question, context, options, choice, slug" aria-label="Search the decision history">
+<select id="dp-area" aria-label="Area"><option value="">All areas</option></select>
+<select id="dp-month" aria-label="Period"><option value="">All periods</option></select>
+<select id="dp-prov" aria-label="Provenance"><option value="">All provenance</option><option value="panel">Imported from the old panel</option><option value="log">Born in the log</option><option value="archive-only">Only in the archive</option></select>
+</div>
+<p class="meta" id="dp-history-count"></p>
+<noscript><p class="meta">Search needs scripting; the complete history stands below either way, newest first.</p></noscript>
+<div id="dp-history-list"></div>
+</details></section>
 <script type="application/json" id="acta-data">${data}</script>
 <script>
 const DATA = JSON.parse(document.getElementById("acta-data").textContent);
@@ -476,10 +946,32 @@ ${script}
 `;
   const stamp = surfaceStampOfPage(raw, data, esc(logPath), records.length);
   const board = decisionBoard(records);
+  const rows = historyRows(board.answered, archive);
+  const facets = historyFacets(rows);
   // First paint on the server, read-only, so the page stands with
-  // scripting off; the script re-renders it live on load.
+  // scripting off; the script re-renders it live on load. The
+  // history paints whole inside its folded details, so no script
+  // stands between the reader and a decision from last year.
+  // Function replacers throughout: a decision's own text may
+  // carry a dollar sign, and a string replacement would read it
+  // as a pattern.
   return raw
     .replace('<meta charset="utf-8">', `<meta charset="utf-8">\n<meta name="acta-surface" content="${stamp}">`)
-    .replace('<div id="dp-open"></div>', `<div id="dp-open">${openBlockHtml(board.open, null, Date.now())}</div>`)
-    .replace('<div id="dp-recent"></div>', `<div id="dp-recent">${recentBlockHtml(board.recent)}</div>`);
+    .replace('<div id="dp-open"></div>', () => `<div id="dp-open">${openBlockHtml(board.open, null, Date.now())}</div>`)
+    .replace('<div id="dp-recent"></div>', () => `<div id="dp-recent">${recentBlockHtml(board.recent)}</div>`)
+    .replace(">Complete history</summary>", `>Complete history (${rows.length} answered decisions)</summary>`)
+    .replace('<div id="dp-history-summary"></div>', () => `<div id="dp-history-summary">${historySummaryHtml(rows, archive)}</div>`)
+    .replace(
+      '<select id="dp-area" aria-label="Area"><option value="">All areas</option></select>',
+      `<select id="dp-area" aria-label="Area"><option value="">All areas</option>${optionsHtml(facets.areas, facets.hasNoArea ? '<option value="__none">(no area recorded)</option>' : "")}</select>`,
+    )
+    .replace(
+      '<select id="dp-month" aria-label="Period"><option value="">All periods</option></select>',
+      `<select id="dp-month" aria-label="Period"><option value="">All periods</option>${optionsHtml(facets.months, "")}</select>`,
+    )
+    .replace(
+      '<p class="meta" id="dp-history-count"></p>',
+      `<p class="meta" id="dp-history-count">${rows.length} of ${rows.length} answered decisions shown</p>`,
+    )
+    .replace('<div id="dp-history-list"></div>', () => `<div id="dp-history-list">${historyHtml(rows)}</div>`);
 }
