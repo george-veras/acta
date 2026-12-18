@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { RenderedPage } from "./serve.ts";
+import { fileVersion, type RenderedPage } from "./serve.ts";
 import { surfaceStampOfPage } from "./explore.ts";
 import { CAMINHOS_CSS, CAMINHOS_SCRIPT } from "./caminhos-view.ts";
 
@@ -220,5 +220,11 @@ ${CAMINHOS_LIVE_SCRIPT}
 // entries figure.
 export function caminhosPage(logPath: string): RenderedPage {
   const source = readCaminhosSource(caminhosPathOf(logPath));
-  return { html: renderCaminhosHtml(source), entries: source.trails.length };
+  // The trails file beside the log is this page's input, so it
+  // is the version a conditional poll revalidates against.
+  return {
+    html: renderCaminhosHtml(source),
+    entries: source.trails.length,
+    version: fileVersion(caminhosPathOf(logPath)),
+  };
 }
