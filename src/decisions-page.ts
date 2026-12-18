@@ -203,6 +203,18 @@ export function ageOf(instant: string, now: number): string {
   return days + (days === 1 ? " day " : " days ") + (hours % 24) + "h old";
 }
 
+// The heading carries how many decisions await the owner, and
+// the number is the length of the very list the section renders
+// below it, never a second count folded elsewhere. One list,
+// one number: a heading that could disagree with its own cards
+// would teach the reader to trust neither. The owner asked for
+// the count beside the heading on 2026-12-18, minutes after
+// answering a queue of five, because the list alone made him
+// count cards by eye.
+export function awaitingHeading(open: BoardOpen[]): string {
+  return "Awaiting you (" + open.length + ")";
+}
+
 function esc(text: string): string {
   return String(text)
     .replaceAll("&", "&amp;")
@@ -357,6 +369,9 @@ function ageOf(instant, now) {
   if (hours < 24) return hours + "h " + (minutes % 60) + "min old";
   const days = Math.floor(hours / 24);
   return days + (days === 1 ? " day " : " days ") + (hours % 24) + "h old";
+}
+function awaitingHeading(open) {
+  return "Awaiting you (" + open.length + ")";
 }
 function dpEsc(text) {
   return String(text).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -805,6 +820,7 @@ function render(records) {
   document.getElementById("entries-line").textContent =
     records.length + " entries \\u00b7 version " + (records.length ? records[records.length - 1].version : 0)
     + " \\u00b7 " + board.open.length + (board.open.length === 1 ? " decision awaits you" : " decisions await you");
+  document.getElementById("dp-awaiting-title").textContent = awaitingHeading(board.open);
   document.getElementById("dp-open").innerHTML = openBlockHtml(board.open, DATA.answer || null, Date.now());
   document.getElementById("dp-recent").innerHTML = recentBlockHtml(board.recent);
   dpRenderHistory(board);
@@ -918,7 +934,7 @@ ${LIVE_CLOCK_SCRIPT}startLiveClock({
 <p class="meta">log: ${esc(logPath)}</p>
 <p class="meta" id="entries-line"></p>
 <p class="meta" id="live-line">live: connecting…</p>
-<section><h2>Awaiting you</h2>
+<section><h2 id="dp-awaiting-title">Awaiting you</h2>
 <p class="meta" id="dp-answer-line"></p>
 <noscript><p class="meta">Answering needs scripting: with it off, this page renders every open decision and its options, read-only.</p></noscript>
 <div id="dp-open"></div></section>
@@ -957,6 +973,10 @@ ${script}
   // as a pattern.
   return raw
     .replace('<meta charset="utf-8">', `<meta charset="utf-8">\n<meta name="acta-surface" content="${stamp}">`)
+    .replace(
+      '<h2 id="dp-awaiting-title">Awaiting you</h2>',
+      () => `<h2 id="dp-awaiting-title">${awaitingHeading(board.open)}</h2>`,
+    )
     .replace('<div id="dp-open"></div>', () => `<div id="dp-open">${openBlockHtml(board.open, null, Date.now())}</div>`)
     .replace('<div id="dp-recent"></div>', () => `<div id="dp-recent">${recentBlockHtml(board.recent)}</div>`)
     .replace(">Complete history</summary>", `>Complete history (${rows.length} answered decisions)</summary>`)

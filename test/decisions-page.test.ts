@@ -7,6 +7,7 @@ import { join } from "node:path";
 import {
   BOARD_SCRIPT,
   ageOf,
+  awaitingHeading,
   decisionBoard,
   historyFacets,
   historyHtml,
@@ -109,12 +110,13 @@ test("ages read in the unit a reader acts on", () => {
 
 test("the embedded script mirrors the typed derivation", () => {
   const mirror = new Function(
-    `${BOARD_SCRIPT}; return { decisionBoard, openBlockHtml, recentBlockHtml, ageOf };`,
+    `${BOARD_SCRIPT}; return { decisionBoard, openBlockHtml, recentBlockHtml, ageOf, awaitingHeading };`,
   )() as {
     decisionBoard: typeof decisionBoard;
     openBlockHtml: typeof openBlockHtml;
     recentBlockHtml: typeof recentBlockHtml;
     ageOf: typeof ageOf;
+    awaitingHeading: typeof awaitingHeading;
   };
   const now = Date.parse("2026-12-18T13:30:00.000Z");
   assert.deepEqual(mirror.decisionBoard(LOG), decisionBoard(LOG));
@@ -126,6 +128,10 @@ test("the embedded script mirrors the typed derivation", () => {
     mirror.recentBlockHtml(decisionBoard(LOG).recent),
     recentBlockHtml(decisionBoard(LOG).recent),
   );
+  assert.equal(
+    mirror.awaitingHeading(decisionBoard(LOG).open),
+    awaitingHeading(decisionBoard(LOG).open),
+  );
 });
 
 test("the page renders its first paint on the server, read-only", () => {
@@ -135,6 +141,51 @@ test("the page renders its first paint on the server, read-only", () => {
   assert.match(html, /The older question, whole\?/);
   assert.match(html, /Option B, as tapped/);
   assert.match(html, /name="viewport"/);
+});
+
+test("the awaiting heading counts the same open list the section renders", () => {
+  // Zero, one and several, each heading confronted with the
+  // cards painted under it. The answered decision in LOG never
+  // counts, because the number is the open list's own length
+  // and not a second fold that could drift from it.
+  const cards = (html: string) =>
+    html
+      .slice(html.indexOf('<div id="dp-open">'), html.indexOf("Recently answered"))
+      .split('data-state="open"').length - 1;
+  const cases: { records: LogRecord[]; heading: string; open: number }[] = [
+    { records: [], heading: "Awaiting you (0)", open: 0 },
+    { records: [LOG[0]], heading: "Awaiting you (1)", open: 1 },
+    { records: LOG, heading: "Awaiting you (2)", open: 2 },
+  ];
+  for (const { records, heading, open } of cases) {
+    const board = decisionBoard(records);
+    assert.equal(board.open.length, open);
+    assert.equal(awaitingHeading(board.open), heading);
+    const html = renderDecisionsHtml("/tmp/operation.jsonl", records, {
+      answerPath: "/agora/answer",
+    });
+    assert.ok(html.includes(`<h2 id="dp-awaiting-title">${heading}</h2>`), heading);
+    assert.equal(cards(html), open, heading);
+  }
+  // An answer arriving in the live records drops the count with
+  // the card, and the embedded render writes the heading from
+  // the same board it paints the cards from, so the page never
+  // needs a reload for the number to follow the list.
+  const answered = decisionBoard([
+    ...LOG,
+    record(6, "decisionAnswered", { decision: "older", option: "yes" }),
+  ]);
+  assert.equal(awaitingHeading(answered.open), "Awaiting you (1)");
+  assert.deepEqual(answered.open.map((d) => d.decision), ["newer"]);
+  const html = renderDecisionsHtml("/tmp/operation.jsonl", LOG, {});
+  assert.ok(
+    html.includes(
+      'document.getElementById("dp-awaiting-title").textContent = awaitingHeading(board.open);',
+    ),
+  );
+  assert.ok(
+    html.includes('document.getElementById("dp-open").innerHTML = openBlockHtml(board.open,'),
+  );
 });
 
 // The complete history: every answered decision below the queue,
