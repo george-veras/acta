@@ -167,7 +167,7 @@ function render(current) {
   document.getElementById("agora-successors").innerHTML = successorsBlockHtml(current.successors, Date.now());
   document.getElementById("agora-tasks").innerHTML = current.tasks.length
     ? current.tasks.map((task) =>
-        '<div class="row">' + chip(task.status, task.status === "open" ? "live" : "ok") + " <strong>"
+        '<div class="row">' + chip(task.status, task.status === "open" ? "live" : task.status === "discharged" ? "bad" : "ok") + " <strong>"
         + escapeHtml(task.name) + "</strong>"
         + (task.worker ? ' <span class="actor">' + escapeHtml(task.worker) + "</span>" : "")
         + (task.front ? ' <span class="meta">' + escapeHtml(task.front) + "</span>" : "")

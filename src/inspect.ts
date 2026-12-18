@@ -529,6 +529,15 @@ function subjectOf(record: LogRecord): string {
   return "";
 }
 
+function dischargedLine(entry: InspectedWork): string {
+  return (
+    `<p>discharged: ${esc(entry.outcome ?? "")}` +
+    (entry.completedBy ? `, the work was done by ${esc(entry.completedBy)}` : ", nobody did the work") +
+    `, recorded ${esc(entry.closedAt ?? "")}</p>` +
+    (entry.reason ? `<p>reason: ${esc(entry.reason)}</p>` : "")
+  );
+}
+
 function workLine(entry: InspectedWork): string {
   if (entry.status === "recorded") {
     return (
@@ -549,6 +558,7 @@ function workLine(entry: InspectedWork): string {
       `<p>deposit: ${esc(entry.artifact ?? "")}, recorded ${esc(entry.closedAt ?? "")}</p>`
     );
   }
+  if (entry.status === "discharged") return head + dischargedLine(entry);
   return head + `<p>deposit: none recorded, the declaration stands open</p>`;
 }
 
@@ -637,6 +647,8 @@ export function renderInspectHtml(inspection: Inspection): string {
               lines.push(
                 `<p>artifact: ${esc(entry.artifact ?? "")}, recorded ${esc(entry.closedAt ?? "")}</p>`,
               );
+            } else if (entry.status === "discharged") {
+              lines.push(dischargedLine(entry));
             } else {
               lines.push(`<p>deposit: none recorded, the declaration stands open</p>`);
             }

@@ -222,9 +222,24 @@ function workDischargedGuard(
     if (p.death.ref !== expected) {
       return `task "${p.task}" cites the missed deadline "${p.death.ref}", which is not its own ("${expected}"); another session's death proves nothing about this task`;
     }
-    const missed = context?.state?.["missed"] as { missed?: string[] } | undefined;
-    if (!missed?.missed?.includes(p.death.ref)) {
-      return `task "${p.task}" cites the missed deadline "${p.death.ref}", and the missed slice carries no such record; the watcher attests a death before the coordinator may discharge it`;
+    const missed = context?.state?.["missed"] as
+      | { missed?: string[]; stamped?: { deadline: string; seq: number }[] }
+      | undefined;
+    const deaths = (missed?.stamped ?? []).filter((m) => m.deadline === p.death.ref);
+    if (deaths.length === 0) {
+      return `task "${p.task}" cites the missed deadline "${p.death.ref}", and the missed slice carries no stamped record of it; the watcher attests a death before the coordinator may discharge it`;
+    }
+    // A name is not a death. The store frees a resolved deadline's
+    // name on purpose, so the same worker can die, come back under
+    // the same name and hold an open deadline while the old miss
+    // still stands in the list. Only a death recorded after this
+    // declaration is this task's death, and a declaration whose
+    // seq the fold cannot read fails closed.
+    if (typeof found.declaredSeq !== "number") {
+      return `task "${p.task}" carries no declared seq, so no death can be proven to follow it`;
+    }
+    if (!deaths.some((m) => m.seq > found.declaredSeq!)) {
+      return `task "${p.task}" cites the missed deadline "${p.death.ref}", whose newest record is seq ${Math.max(...deaths.map((m) => m.seq))}, before this task was declared at seq ${found.declaredSeq}; an earlier session's death under a reused name does not close this task`;
     }
   } else if (p.death.kind === "work-missed") {
     if (p.death.ref !== p.task) {
@@ -249,11 +264,10 @@ function workDischargedGuard(
     if (successor.front !== found.front) {
       return `the successor "${p.completedBy}" belongs to front "${successor.front}", not "${found.front}"`;
     }
-    if (
-      typeof found.declaredSeq === "number" &&
-      typeof successor.declaredSeq === "number" &&
-      successor.declaredSeq <= found.declaredSeq
-    ) {
+    if (typeof found.declaredSeq !== "number" || typeof successor.declaredSeq !== "number") {
+      return `task "${p.task}" or its successor "${p.completedBy}" carries no declared seq, so the order between them cannot be proven`;
+    }
+    if (successor.declaredSeq <= found.declaredSeq) {
       return `the successor "${p.completedBy}" was declared at seq ${successor.declaredSeq}, before task "${p.task}" at seq ${found.declaredSeq}; work that already stood cannot have replaced it`;
     }
   } else if (p.completedBy) {
@@ -402,12 +416,32 @@ export const workTransitions = {
 };
 
 // The missed slice the discharge guard reads through the guard
-// context: deadline names the watcher wrote, nothing more.
+// context. The names stay for the readers that already use them,
+// and stamped carries each miss with the record's own seq, because
+// a name alone cannot say whether a death followed a declaration:
+// the store frees a resolved deadline's name, and a reused name
+// would otherwise let an old death close new work. Old records
+// gain their stamp on replay, from the record itself.
 const MissedState = {
   type: "object",
   required: ["missed"],
   additionalProperties: false,
-  properties: { missed: { type: "array", items: { type: "string" } } },
+  properties: {
+    missed: { type: "array", items: { type: "string" } },
+    stamped: {
+      type: "array",
+      items: {
+        type: "object",
+        required: ["deadline", "seq", "at"],
+        additionalProperties: false,
+        properties: {
+          deadline: { type: "string" },
+          seq: { type: "number" },
+          at: { type: "string" },
+        },
+      },
+    },
+  },
 };
 
 const SessionsState = {
@@ -433,9 +467,14 @@ export const watchConfig = defineActa({
         additionalProperties: false,
         properties: { deadline: { type: "string", minLength: 1 } },
       },
-      apply: (slice: unknown, payload: unknown) => ({
-        missed: [...(slice as { missed: string[] }).missed, (payload as { deadline: string }).deadline],
-      }),
+      apply: (slice: unknown, payload: unknown, meta?: { seq: number; at: string }) => {
+        const m = slice as { missed: string[]; stamped?: { deadline: string; seq: number; at: string }[] };
+        const deadline = (payload as { deadline: string }).deadline;
+        return {
+          missed: [...m.missed, deadline],
+          stamped: [...(m.stamped ?? []), ...(meta ? [{ deadline, seq: meta.seq, at: meta.at }] : [])],
+        };
+      },
     },
     sessionDeclared: {
       slice: "sessions",

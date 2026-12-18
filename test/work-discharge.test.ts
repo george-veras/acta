@@ -235,3 +235,79 @@ test("the guard context carries the whole state, and old guards ignore it", asyn
   assert.equal(seen!.transition, "probe");
   assert.ok((await acta.propose("coordinator", "old", {})).ok);
 });
+
+test("an old death under a reused name does not close new work", async () => {
+  // The attack an independent verification landed on the first
+  // version of this guard: the store frees a resolved deadline's
+  // name, so a worker can die, come back under the same name and
+  // hold open work while the old miss still stands in the list.
+  const h = house();
+  await h.declare("build", "session-1");
+  await h.died("session-1");
+  await h.write("coordinator", "workDischarged", {
+    task: "build",
+    outcome: "abandoned",
+    death: { kind: "deposit-missed", ref: "session-1-deposit" },
+    reason: "the session died and nobody redid it",
+  });
+  await h.declare("build-again", "session-1");
+  await h.refuse(
+    "coordinator",
+    "workDischarged",
+    {
+      task: "build-again",
+      outcome: "abandoned",
+      death: { kind: "deposit-missed", ref: "session-1-deposit" },
+      reason: "inconvenient, so call it dead",
+    },
+    /reused name/,
+  );
+  // The extreme form: a death recorded before the task existed.
+  await h.died("ghost");
+  await h.declare("late", "ghost");
+  await h.refuse(
+    "coordinator",
+    "workDischarged",
+    {
+      task: "late",
+      outcome: "abandoned",
+      death: { kind: "deposit-missed", ref: "ghost-deposit" },
+      reason: "it was dead before it was born",
+    },
+    /reused name/,
+  );
+  // A fresh death after the declaration closes it honestly.
+  await h.died("session-1");
+  await h.write("coordinator", "workDischarged", {
+    task: "build-again",
+    outcome: "abandoned",
+    death: { kind: "deposit-missed", ref: "session-1-deposit" },
+    reason: "the second session under this name died too",
+  });
+  assert.equal(h.record("build-again")!.status, "discharged");
+});
+
+test("the reading surfaces say dead work is dead, never open and never done", async () => {
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { inspectLog, renderInspectHtml } = await import("../src/index.ts");
+  const logPath = join(mkdtempSync(join(tmpdir(), "acta-discharge-")), "op.jsonl");
+  const acta = new Acta(watchConfig, { logPath });
+  const write = async (seat: string, transition: string, payload: unknown) => {
+    const r = await acta.propose(seat, transition, payload);
+    assert.ok(r.ok, JSON.stringify(r));
+  };
+  await write("launcher", "workDeclared", { task: "build", worker: "s1", class: "agent", front: "f" });
+  await write("watcher", "depositMissed", { deadline: "s1-deposit" });
+  await write("coordinator", "workDischarged", {
+    task: "build",
+    outcome: "abandoned",
+    death: { kind: "deposit-missed", ref: "s1-deposit" },
+    reason: "nobody redid it",
+  });
+  const html = renderInspectHtml(inspectLog(logPath));
+  assert.match(html, /discharged: abandoned, nobody did the work/);
+  assert.match(html, /reason: nobody redid it/);
+  assert.doesNotMatch(html, /the declaration stands open/);
+});
