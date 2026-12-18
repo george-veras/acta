@@ -88,7 +88,10 @@ test("successorMissed: the watcher folds the deadline name like depositMissed, t
   await refusal(acta, "coordinator", "successorMissed", { deadline: "front-b-conversion", successor: "front-b" });
   assert.ok((await acta.propose("watcher", "depositMissed", { deadline: "s1-deposit" })).ok);
   assert.ok((await acta.propose("watcher", "successorMissed", { deadline: "front-b-conversion", successor: "front-b" })).ok);
-  assert.deepEqual(acta.snapshot().state.missed, { missed: ["s1-deposit", "front-b-conversion"] });
+  const missed = acta.snapshot().state.missed as { missed: string[]; stamped: { deadline: string; seq: number }[] };
+  assert.deepEqual(missed.missed, ["s1-deposit", "front-b-conversion"]);
+  assert.deepEqual(missed.stamped.map((m) => m.deadline), ["s1-deposit", "front-b-conversion"]);
+  assert.ok(missed.stamped[1].seq > missed.stamped[0].seq);
 });
 
 test("conversion deadline: satisfied by the successor's declaration, missed when it never comes, then discharged", async () => {

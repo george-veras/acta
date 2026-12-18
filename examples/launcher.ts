@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { MissedState, missedApply } from "./missed.ts";
 import { defineActa, type EffectContext } from "../src/index.ts";
 import checkpointsConfig from "./checkpoints.ts";
 
@@ -62,13 +63,6 @@ const AlertsState = {
       },
     },
   },
-};
-
-const MissedState = {
-  type: "object",
-  required: ["missed"],
-  additionalProperties: false,
-  properties: { missed: { type: "array", items: { type: "string" } } },
 };
 
 const DepositInput = {
@@ -241,11 +235,7 @@ export default defineActa({
       slice: "missed",
       seats: ["watcher"],
       input: DeadlineInput,
-      apply: (slice, payload) => {
-        const missed = slice as { missed: string[] };
-        const { deadline } = payload as { deadline: string };
-        return { missed: [...missed.missed, deadline] };
-      },
+      apply: missedApply,
     },
   },
   effects: [

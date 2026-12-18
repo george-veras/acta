@@ -36,7 +36,7 @@ export interface AgoraTask {
   name: string;
   worker: string | null;
   front: string | null;
-  status: "open" | "deposited";
+  status: "open" | "deposited" | "discharged";
   declaredVersion: number;
   depositedVersion: number | null;
 }
@@ -176,6 +176,12 @@ export function agoraBoard(records: LogRecord[]): AgoraBoard {
           prior.status = "deposited";
           prior.depositedVersion = record.version;
         }
+      }
+      if (record.transition === "workDischarged" && typeof payload.task === "string") {
+        // Dead work, closed with its proof: it leaves the open
+        // tasks without ever reading as deposited.
+        const prior = tasks.get(payload.task);
+        if (prior && prior.status === "open") prior.status = "discharged";
       }
       if (record.transition === "actRecorded" && typeof payload.front === "string") {
         const front = frontOf(payload.front);

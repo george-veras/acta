@@ -73,7 +73,7 @@ export interface InspectedLanding {
 
 export type InspectedVerdict = "verified" | "failed" | "pending" | "not-deposited";
 
-export type InspectedWorkStatus = "declared" | "deposited" | "recorded";
+export type InspectedWorkStatus = "declared" | "deposited" | "recorded" | "discharged";
 
 export interface InspectedWork {
   task: string | null;
@@ -89,6 +89,9 @@ export interface InspectedWork {
   declaredAt?: string;
   closedSeq?: number;
   closedAt?: string;
+  outcome?: string;
+  completedBy?: string;
+  reason?: string;
 }
 
 export interface InspectedCheckpointHit {
@@ -300,10 +303,13 @@ export function foldLog(
     } else if (
       record.transition === "workDeclared" ||
       record.transition === "workDeposited" ||
+      record.transition === "workDischarged" ||
       record.transition === "actRecorded"
     ) {
       // Work records: a declaration opens a task, a deposit
-      // closes it with the artifact delivered, and an act is a
+      // closes it with the artifact delivered, a discharge closes
+      // it as dead (superseded by a named successor, or abandoned
+      // under its own name, never as done), and an act is a
       // single closed record. The fold keeps the first
       // declaration of a task and the first deposit that closes
       // it, as it does for deposits and landings; a deposit
@@ -352,6 +358,17 @@ export function foldLog(
             entry.closedSeq = record.seq;
             entry.closedAt = record.at;
           }
+        }
+      } else if (record.transition === "workDischarged") {
+        const task = stringField(record.payload, "task");
+        const entry = task ? workByTask.get(task) : undefined;
+        if (entry && entry.status === "declared") {
+          entry.status = "discharged";
+          entry.outcome = stringField(record.payload, "outcome");
+          entry.completedBy = stringField(record.payload, "completedBy");
+          entry.reason = stringField(record.payload, "reason");
+          entry.closedSeq = record.seq;
+          entry.closedAt = record.at;
         }
       } else {
         const entry: InspectedWork = {
@@ -512,6 +529,15 @@ function subjectOf(record: LogRecord): string {
   return "";
 }
 
+function dischargedLine(entry: InspectedWork): string {
+  return (
+    `<p>discharged: ${esc(entry.outcome ?? "")}` +
+    (entry.completedBy ? `, the work was done by ${esc(entry.completedBy)}` : ", nobody did the work") +
+    `, recorded ${esc(entry.closedAt ?? "")}</p>` +
+    (entry.reason ? `<p>reason: ${esc(entry.reason)}</p>` : "")
+  );
+}
+
 function workLine(entry: InspectedWork): string {
   if (entry.status === "recorded") {
     return (
@@ -532,6 +558,7 @@ function workLine(entry: InspectedWork): string {
       `<p>deposit: ${esc(entry.artifact ?? "")}, recorded ${esc(entry.closedAt ?? "")}</p>`
     );
   }
+  if (entry.status === "discharged") return head + dischargedLine(entry);
   return head + `<p>deposit: none recorded, the declaration stands open</p>`;
 }
 
@@ -620,6 +647,8 @@ export function renderInspectHtml(inspection: Inspection): string {
               lines.push(
                 `<p>artifact: ${esc(entry.artifact ?? "")}, recorded ${esc(entry.closedAt ?? "")}</p>`,
               );
+            } else if (entry.status === "discharged") {
+              lines.push(dischargedLine(entry));
             } else {
               lines.push(`<p>deposit: none recorded, the declaration stands open</p>`);
             }

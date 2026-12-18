@@ -106,6 +106,10 @@ function board(records) {
         const prior = tasks.get(payload.task);
         if (prior) { prior.status = "deposited"; prior.depositedVersion = record.version; }
       }
+      if (record.transition === "workDischarged" && typeof payload.task === "string") {
+        const prior = tasks.get(payload.task);
+        if (prior && prior.status === "open") prior.status = "discharged";
+      }
       if (record.transition === "actRecorded" && typeof payload.front === "string") {
         const front = frontOf(payload.front);
         const kind = typeof payload.kind === "string" ? payload.kind : "act";
@@ -163,7 +167,7 @@ function render(current) {
   document.getElementById("agora-successors").innerHTML = successorsBlockHtml(current.successors, Date.now());
   document.getElementById("agora-tasks").innerHTML = current.tasks.length
     ? current.tasks.map((task) =>
-        '<div class="row">' + chip(task.status, task.status === "open" ? "live" : "ok") + " <strong>"
+        '<div class="row">' + chip(task.status, task.status === "open" ? "live" : task.status === "discharged" ? "bad" : "ok") + " <strong>"
         + escapeHtml(task.name) + "</strong>"
         + (task.worker ? ' <span class="actor">' + escapeHtml(task.worker) + "</span>" : "")
         + (task.front ? ' <span class="meta">' + escapeHtml(task.front) + "</span>" : "")

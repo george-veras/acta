@@ -242,7 +242,12 @@ function recordProblems(raw: Record<string, unknown>, config: ActaConfig, record
     const checked = validate(payload, decl.input);
     if (!checked.ok) problems.push(`${name} payload refused by the config schema: ${checked.errors.join("; ")}`);
     else if (decl.guard) {
-      const verdict = decl.guard(state[decl.slice], payload);
+      const verdict = decl.guard(structuredClone(state[decl.slice]), structuredClone(payload), {
+        state: structuredClone(state),
+        seat: "launcher",
+        transition: name,
+        version: records.length,
+      });
       if (verdict !== true) problems.push(`${name} refused by the config guard: ${verdict}`);
     }
   }

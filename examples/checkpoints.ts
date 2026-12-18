@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { MissedState, missedApply } from "./missed.ts";
 import { defineActa, type EffectContext } from "../src/index.ts";
 
 // A build session's declared life: the S5 reference configuration
@@ -111,13 +112,6 @@ const AlertsState = {
       },
     },
   },
-};
-
-const MissedState = {
-  type: "object",
-  required: ["missed"],
-  additionalProperties: false,
-  properties: { missed: { type: "array", items: { type: "string" } } },
 };
 
 // A landing written before the successor rule carries none of the
@@ -395,15 +389,11 @@ function dischargeApply(slice: unknown, payload: unknown): Landings {
   return { ...landings, discharges: [...(landings.discharges ?? []), { successor, reason }] };
 }
 
-// depositMissed and successorMissed fold the same way: the
-// deadline's name joins the missed list. successorMissed carries
+// depositMissed and successorMissed fold the same way, through
+// the one shared missedApply: the deadline's name joins the list
+// and the record's seq joins the stamps. successorMissed carries
 // the successor as data in its payload, so the record names it
 // without anyone parsing the deadline's name.
-function missedApply(slice: unknown, payload: unknown): { missed: string[] } {
-  const missed = slice as { missed: string[] };
-  const { deadline } = payload as { deadline: string };
-  return { missed: [...missed.missed, deadline] };
-}
 
 // The conversion deadline kind, as the registration the landing
 // act writes beside a landing in successor form.
