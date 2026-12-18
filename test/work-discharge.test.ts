@@ -311,3 +311,24 @@ test("the reading surfaces say dead work is dead, never open and never done", as
   assert.match(html, /reason: nobody redid it/);
   assert.doesNotMatch(html, /the declaration stands open/);
 });
+
+test("a conversion deadline expiring does not erase a death's stamp", async () => {
+  // The second verification's attack: successorMissed writes the
+  // same slice, and a copy of the apply that rebuilt it from names
+  // alone wiped every stamp, so an honest discharge became
+  // impossible with the watcher's record standing right there.
+  const h = house();
+  await h.declare("build", "session-1");
+  await h.died("session-1");
+  await h.write("watcher", "successorMissed", {
+    deadline: "next-front-conversion",
+    successor: "next-front",
+  });
+  await h.write("coordinator", "workDischarged", {
+    task: "build",
+    outcome: "abandoned",
+    death: { kind: "deposit-missed", ref: "session-1-deposit" },
+    reason: "the session died, and a later conversion miss changes nothing about it",
+  });
+  assert.equal(h.record("build")!.status, "discharged");
+});

@@ -9,6 +9,9 @@
 // the operation, not to the watch.
 
 import { defineActa } from "../src/config.ts";
+import { MissedState, missedApply } from "./missed.ts";
+
+export { MissedState, missedApply };
 
 export const WorkState = {
   type: "object",
@@ -415,35 +418,6 @@ export const workTransitions = {
   },
 };
 
-// The missed slice the discharge guard reads through the guard
-// context. The names stay for the readers that already use them,
-// and stamped carries each miss with the record's own seq, because
-// a name alone cannot say whether a death followed a declaration:
-// the store frees a resolved deadline's name, and a reused name
-// would otherwise let an old death close new work. Old records
-// gain their stamp on replay, from the record itself.
-const MissedState = {
-  type: "object",
-  required: ["missed"],
-  additionalProperties: false,
-  properties: {
-    missed: { type: "array", items: { type: "string" } },
-    stamped: {
-      type: "array",
-      items: {
-        type: "object",
-        required: ["deadline", "seq", "at"],
-        additionalProperties: false,
-        properties: {
-          deadline: { type: "string" },
-          seq: { type: "number" },
-          at: { type: "string" },
-        },
-      },
-    },
-  },
-};
-
 const SessionsState = {
   type: "object",
   required: ["declared"],
@@ -467,14 +441,24 @@ export const watchConfig = defineActa({
         additionalProperties: false,
         properties: { deadline: { type: "string", minLength: 1 } },
       },
-      apply: (slice: unknown, payload: unknown, meta?: { seq: number; at: string }) => {
-        const m = slice as { missed: string[]; stamped?: { deadline: string; seq: number; at: string }[] };
-        const deadline = (payload as { deadline: string }).deadline;
-        return {
-          missed: [...m.missed, deadline],
-          stamped: [...(m.stamped ?? []), ...(meta ? [{ deadline, seq: meta.seq, at: meta.at }] : [])],
-        };
+      apply: missedApply,
+    },
+    // The other writer of the missed slice, standing here as it
+    // stands in the operation: a conversion deadline expiring must
+    // not erase the stamps the discharge guard reads.
+    successorMissed: {
+      slice: "missed",
+      seats: ["watcher"],
+      input: {
+        type: "object",
+        required: ["deadline"],
+        additionalProperties: false,
+        properties: {
+          deadline: { type: "string", minLength: 1 },
+          successor: { type: "string", minLength: 1 },
+        },
       },
+      apply: missedApply,
     },
     sessionDeclared: {
       slice: "sessions",
@@ -492,7 +476,7 @@ export const watchConfig = defineActa({
   seats: {
     coordinator: { manifest: { transitions: ["workDeclared", "workDeposited", "workDischarged"] } },
     launcher: { manifest: { transitions: ["sessionDeclared", "workDeclared"] } },
-    watcher: { manifest: { transitions: ["workMissed", "workUndeclared", "depositMissed"] } },
+    watcher: { manifest: { transitions: ["workMissed", "workUndeclared", "depositMissed", "successorMissed"] } },
   },
 });
 
