@@ -673,7 +673,12 @@ test("the answer endpoint on the explore serve form: mounted only with --config,
   const plainBase = `http://127.0.0.1:${plainPort}`;
   const base = `http://127.0.0.1:${answerPort}`;
   const unserved = (html: string) =>
-    html.replace(/<p class="meta">served at [^<]*<\/p>/g, "").replace(/page served [^<]*/g, "page served");
+    html
+      .replace(/<p class="meta">served at [^<]*<\/p>/g, "")
+      .replace(/page served [^<]*/g, "page served")
+      // The embedded ETag carries the serving process's boot, so
+      // it is the act of serving, not the page, like the line above.
+      .replace(/<meta name="acta-etag" content='[^']*'>\n/g, "");
   try {
     for (const target of [plainBase, base]) {
       let ready = false;
@@ -747,6 +752,87 @@ test("the answer endpoint on the explore serve form: mounted only with --config,
   } finally {
     plain.kill();
     answering.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The weight of a live page: the clock refetches every heartbeat,
+// so unchanged inputs must answer 304 with no body, and a body
+// that does travel must travel gzipped to a client that accepts
+// it. Raw http here, because fetch would decompress quietly and
+// hide exactly what this test measures.
+test("conditional polls and gzip: unchanged inputs cost no body, changed ones travel packed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-"));
+  const logPath = join(dir, "operation.jsonl");
+  const bulk = "history that does not change between heartbeats ".repeat(400);
+  writeFileSync(
+    logPath,
+    lineOf(record(1, "deposit", "launcher", { session: "alpha", head: "aaa" })),
+    "utf8",
+  );
+  const server = serveLog(
+    logPath,
+    (path) => {
+      const records = new Log(path).readAll();
+      const sessions = records
+        .map((r) => String((r.payload as Record<string, unknown>).session))
+        .join(" ");
+      return {
+        html: `<html><head><title>t</title></head><body>${sessions} ${bulk}</body></html>`,
+        entries: records.length,
+      };
+    },
+    0,
+    (path) => {
+      const folded = inspectLog(path);
+      return { entries: folded.entries, state: { entries: folded.entries } };
+    },
+  );
+  const raw = (base: string, route: string, headers: Record<string, string> = {}) =>
+    new Promise<{ status: number; headers: Record<string, unknown>; body: Buffer }>((resolve, reject) => {
+      get(`${base}${route}`, { headers }, (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () =>
+          resolve({ status: response.statusCode ?? 0, headers: response.headers, body: Buffer.concat(chunks) }),
+        );
+      }).on("error", reject);
+    });
+  try {
+    const base = await baseUrl(server);
+    const first = await raw(base, "/");
+    assert.equal(first.status, 200);
+    const tag = String(first.headers.etag ?? "");
+    assert.ok(tag.startsWith('W/"'), "the page carries a weak ETag over its inputs");
+    assert.ok(
+      first.body.toString("utf8").includes(`<meta name="acta-etag" content='${tag}'>`),
+      "the tag rides in the page, so the first poll is already conditional",
+    );
+    assert.equal(first.headers["content-encoding"], undefined, "no gzip to a client that did not ask");
+
+    const still = await raw(base, "/", { "if-none-match": tag });
+    assert.equal(still.status, 304, "unchanged inputs answer 304");
+    assert.equal(still.body.length, 0, "and the 304 carries no body at all");
+
+    const packed = await raw(base, "/", { "accept-encoding": "gzip, deflate" });
+    assert.equal(packed.headers["content-encoding"], "gzip");
+    assert.ok(packed.body.length < first.body.length / 2, "the packed page is far smaller on the wire");
+    assert.equal(String(packed.headers["content-length"]), String(packed.body.length));
+
+    const state = await raw(base, "/state.json");
+    const stateTag = String(state.headers.etag ?? "");
+    assert.ok(stateTag, "/state.json carries its own tag");
+    assert.equal((await raw(base, "/state.json", { "if-none-match": stateTag })).status, 304);
+
+    // The log moves, and every held tag goes stale with it.
+    appendFileSync(logPath, lineOf(record(2, "deposit", "launcher", { session: "beta", head: "bbb" })), "utf8");
+    const moved = await raw(base, "/", { "if-none-match": tag });
+    assert.equal(moved.status, 200, "a moved log fetches in full");
+    assert.notEqual(String(moved.headers.etag), tag);
+    assert.ok(moved.body.toString("utf8").includes("beta"));
+    assert.equal((await raw(base, "/state.json", { "if-none-match": stateTag })).status, 200);
+  } finally {
+    server.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,6 +1,8 @@
 import { createServer, type IncomingMessage, type IncomingHttpHeaders, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, statSync, watch, type FSWatcher } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { HEARTBEAT_MS } from "./live-clock.ts";
 
 // The live reading surface: a small HTTP server over one log,
@@ -56,6 +58,27 @@ import { HEARTBEAT_MS } from "./live-clock.ts";
 // handler's own, narrow authority (src/answer.ts). Without write
 // routes the server is the read surface it always was.
 //
+// The weight of a live page: folding fresh on every request is
+// cheap on this machine and expensive on the reader's, because
+// the live clock refetches its page every heartbeat as the floor
+// under the stream (src/live-clock.ts). Measured on 2026-12-18,
+// /decisions answered 2,850,544 bytes, most of it closed history
+// that does not change between heartbeats, and the owner's phone
+// pulled the whole thing every five seconds. Two ordinary HTTP
+// mechanisms answer that without touching the live property.
+// Pages and /state.json carry an ETag naming the inputs they
+// folded, so a poll over unchanged inputs answers 304 with no
+// body at all; and a body that does travel travels gzipped when
+// the client accepts it. The ETag is weak on purpose: the served
+// line and the rendered ages move with the clock while the fold
+// stands still, and it is the fold, not the clock, that the poll
+// asks about. A renderer names its inputs in RenderedPage.version
+// (fileVersion below, over the files it read); without one the
+// log itself is the version, which is the truth for every page
+// that folds the log alone. The tag also carries this process's
+// boot, so a restart, which is how new page code arrives, makes
+// every held tag stale and the next poll fetches in full.
+//
 // A log missing at request time is a 500 with a plain message,
 // never a crash: the server stays up, and the next request
 // after the log returns answers normally. Any other path is
@@ -64,6 +87,83 @@ import { HEARTBEAT_MS } from "./live-clock.ts";
 export interface RenderedPage {
   html: string;
   entries: number;
+  // The identity of the inputs this render folded, for the ETag.
+  // Absent, the serve versions the page by the log alone.
+  version?: string;
+}
+
+// A version string over the files a render read: size and
+// modification instant each, absent named as absent. The log is
+// append-only and the complements beside it are rewritten whole,
+// so the pair moves exactly when a reader's copy goes stale.
+export function fileVersion(...paths: string[]): string {
+  return paths
+    .map((path) => {
+      try {
+        const stat = statSync(path);
+        return `${path}:${stat.size}:${stat.mtimeMs}`;
+      } catch {
+        return `${path}:absent`;
+      }
+    })
+    .join("|");
+}
+
+// This process's boot, in every ETag: new code arrives by
+// restart, and a tag held across one must not match.
+const BOOT = randomBytes(6).toString("hex");
+
+function etagOf(route: string, version: string): string {
+  const hash = createHash("sha256").update(version).digest("hex").slice(0, 24);
+  return `W/"${BOOT}-${route}-${hash}"`;
+}
+
+function holdsTag(request: IncomingMessage, etag: string): boolean {
+  const held = request.headers["if-none-match"];
+  if (!held) return false;
+  return held.split(",").some((tag) => tag.trim() === etag || tag.trim() === "*");
+}
+
+// Below this a body is not worth the gzip header dance; every
+// real page here is far above it.
+const GZIP_FLOOR = 1024;
+
+// One body out the door: the ETag when the route has one, gzip
+// when the client accepts it and the body earns it, and the
+// length either way, so a reader can tell what a poll cost.
+function send(
+  request: IncomingMessage,
+  response: ServerResponse,
+  contentType: string,
+  body: string,
+  etag?: string,
+): void {
+  const headers: Record<string, string> = {
+    "content-type": contentType,
+    // Revalidate every time: the tag makes that nearly free, and
+    // a cache answering from its shelf would break the live page.
+    "cache-control": "no-cache",
+    vary: "accept-encoding",
+  };
+  if (etag) headers.etag = etag;
+  const acceptsGzip = /\bgzip\b/.test(String(request.headers["accept-encoding"] ?? ""));
+  const raw = Buffer.from(body, "utf8");
+  if (acceptsGzip && raw.length >= GZIP_FLOOR) {
+    const packed = gzipSync(raw);
+    headers["content-encoding"] = "gzip";
+    headers["content-length"] = String(packed.length);
+    response.writeHead(200, headers);
+    response.end(packed);
+    return;
+  }
+  headers["content-length"] = String(raw.length);
+  response.writeHead(200, headers);
+  response.end(raw);
+}
+
+function notModified(response: ServerResponse, etag: string): void {
+  response.writeHead(304, { etag, "cache-control": "no-cache", vary: "accept-encoding" });
+  response.end();
 }
 
 export type LogRenderer = (logPath: string) => RenderedPage;
@@ -329,8 +429,16 @@ export function serveLog(
         return;
       }
       if (request.url === "/state.json") {
-        response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-        response.end(folded.body + "\n");
+        // The envelope carries the serving instant, so the tag
+        // names the log and the count, never the body: a reader
+        // holding it asks whether the fold moved, and 304 is the
+        // whole answer when it did not.
+        const etag = etagOf("state", `${fileVersion(logPath)}|${folded.entries}`);
+        if (holdsTag(request, etag)) {
+          notModified(response, etag);
+          return;
+        }
+        send(request, response, "application/json; charset=utf-8", folded.body + "\n", etag);
         return;
       }
       response.writeHead(200, {
@@ -364,14 +472,28 @@ export function serveLog(
       plain(response, 500, `acta serve: the fold failed: ${message}\n`);
       return;
     }
+    const etag = etagOf(
+      (request.url ?? "/").replace(/[^a-z0-9]+/gi, "-") || "root",
+      `${page.version ?? fileVersion(logPath)}|${page.entries}`,
+    );
+    if (holdsTag(request, etag)) {
+      notModified(response, etag);
+      return;
+    }
     const servedLine =
       `<p class="meta">served at ${new Date().toISOString()}, ` +
       `${page.entries} entries, folded fresh from the log on this request</p>`;
-    const html = page.html.includes("</body>")
-      ? page.html.replace("</body>", `${servedLine}\n</body>`)
-      : `${page.html}\n${servedLine}\n`;
-    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    response.end(html);
+    // The tag rides in the page too, so the live clock's first
+    // poll is already conditional instead of fetching in full
+    // once to learn what this response knew.
+    const tagMeta = `<meta name="acta-etag" content='${etag}'>`;
+    const withTag = page.html.includes("</head>")
+      ? page.html.replace("</head>", `${tagMeta}\n</head>`)
+      : `${tagMeta}\n${page.html}`;
+    const html = withTag.includes("</body>")
+      ? withTag.replace("</body>", `${servedLine}\n</body>`)
+      : `${withTag}\n${servedLine}\n`;
+    send(request, response, "text/html; charset=utf-8", html, etag);
   });
   server.listen(port, "127.0.0.1");
   return server;

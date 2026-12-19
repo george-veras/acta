@@ -84,6 +84,11 @@ class Harness {
   fetches = 0;
   serverUp = true;
   served = { records: recs(3), surface: "own" };
+  // The tag the page was served with, and the tag the server
+  // holds now: equal, a conditional poll answers 304.
+  pageTag: string | null = null;
+  serverTag: string | null = null;
+  sentTags: Array<string | undefined> = [];
   current: Rec[] = recs(3);
   accepted: number[] = [];
   reloads = 0;
@@ -92,8 +97,10 @@ class Harness {
   intervals: Array<{ fn: () => void; ms: number }> = [];
   onVisible: (() => void) | null = null;
 
-  constructor() {
+  constructor(pageTag: string | null = null) {
     const h = this;
+    h.pageTag = pageTag;
+    h.serverTag = pageTag;
     const RealDate = Date;
     class FakeDate extends RealDate {
       constructor(value?: number) {
@@ -137,16 +144,30 @@ class Harness {
       document: {
         visibilityState: "visible",
         getElementById: (id: string) => (id === "live-line" ? h.seal : null),
-        querySelector: (selector: string) => (selector === 'meta[name="acta-surface"]' ? { content: "own" } : null),
+        querySelector: (selector: string) =>
+          selector === 'meta[name="acta-surface"]'
+            ? { content: "own" }
+            : selector === 'meta[name="acta-etag"]' && h.pageTag
+              ? { content: h.pageTag }
+              : null,
         addEventListener: (type: string, fn: () => void) => {
           if (type === "visibilitychange") h.onVisible = fn;
         },
       },
       location: { href: "http://127.0.0.1:8932/", reload: () => { h.reloads += 1; } },
-      fetch: async () => {
+      fetch: async (_url: string, init?: { headers?: Record<string, string> }) => {
         h.fetches += 1;
+        h.sentTags.push(init?.headers?.["if-none-match"]);
         if (!h.serverUp) throw new TypeError("Failed to fetch");
-        return { ok: true, text: async () => "<html></html>" };
+        if (h.serverTag && init?.headers?.["if-none-match"] === h.serverTag) {
+          return { ok: false, status: 304, headers: { get: () => h.serverTag }, text: async () => "" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (name: string) => (name === "etag" ? h.serverTag : null) },
+          text: async () => "<html></html>",
+        };
       },
       DOMParser: FakeDOMParser,
       EventSource: FakeEventSource,
@@ -279,4 +300,28 @@ test("both live pages embed the one script and no drifted copy; the Agora page g
   const stampOf = (page: string) => /name="acta-surface" content="([0-9a-f]+)"/.exec(page)?.[1];
   assert.ok(stampOf(agora), "the Agora page carries no surface stamp");
   assert.equal(stampOf(renderAgoraHtml("/tmp/other.jsonl", [])), stampOf(agora), "the Agora stamp moved with the data");
+});
+
+test("the poll is conditional: a 304 keeps the page live with no DOM work, a moved fold fetches in full", async () => {
+  const h = new Harness('W/"boot-decisions-aaa"');
+  // A deaf stream: only the poll floor can keep the seal honest,
+  // and every tick over unchanged inputs answers 304.
+  for (const at of [5000, 10_000, 15_000, 20_000]) {
+    h.now = T + at;
+    await h.tick();
+  }
+  assert.deepEqual(h.sentTags, Array(4).fill('W/"boot-decisions-aaa"'), "the clock did not send the tag the page was served with");
+  assert.deepEqual(h.accepted, [], "a 304 rendered something");
+  assert.match(h.seal.textContent, /^live: polling, last update 0s ago/, "304s alone did not keep the page live");
+  // The fold moves: the server's tag moves with it, the next poll
+  // fetches in full, accepts the records and holds the new tag.
+  h.serverTag = 'W/"boot-decisions-bbb"';
+  h.served.records = recs(4);
+  h.now = T + 25_000;
+  await h.tick();
+  assert.deepEqual(h.accepted, [4], "the moved fold was not accepted");
+  h.now = T + 30_000;
+  await h.tick();
+  assert.equal(h.sentTags.at(-1), 'W/"boot-decisions-bbb"', "the clock kept polling with the stale tag");
+  assert.deepEqual(h.accepted, [4], "the still fold rendered again");
 });

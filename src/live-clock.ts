@@ -22,6 +22,15 @@
 // and every tick refetches the page as the floor under the stream,
 // so a deaf stream can delay an update by one tick at most.
 //
+// The refetch is conditional. The serve tags each page with the
+// inputs it folded and embeds the tag in the page (src/serve.ts),
+// the clock sends it back as If-None-Match, and unchanged inputs
+// answer 304 with no body. A 304 still proves the server answered
+// this tick, which is all the floor owes the seal, so the clock
+// counts it as a successful poll and does no DOM work. The page in
+// full travels only when the fold actually moved, or when the
+// serve restarted and every held tag went stale with it.
+//
 // One derivation, two forms, in the checkpoints-view discipline:
 // liveReading below is the typed form, and LIVE_CLOCK_SCRIPT
 // carries its mirror together with the machinery (the stream, the
@@ -136,6 +145,8 @@ function liveReading(input) {
 function startLiveClock(hooks) {
   const sealEl = document.getElementById("live-line");
   const clock = { lastStreamAt: null, streamOpenedAt: null, lastPollAt: Date.now(), surfacePending: false };
+  const tagMeta = document.querySelector ? document.querySelector('meta[name="acta-etag"]') : null;
+  let heldTag = tagMeta ? tagMeta.content : null;
   let source = null;
   let fetching = false;
   function readClock() {
@@ -179,8 +190,20 @@ function startLiveClock(hooks) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), LIVE_HEARTBEAT_MS);
     try {
-      const response = await fetch(location.href, { cache: "no-store", signal: controller.signal });
+      const response = await fetch(location.href, {
+        cache: "no-store",
+        signal: controller.signal,
+        headers: heldTag ? { "if-none-match": heldTag } : {},
+      });
+      if (response.status === 304) {
+        // The server answered and the fold stands still: a good
+        // poll with nothing to render.
+        clock.lastPollAt = Date.now();
+        return;
+      }
       if (!response.ok) return;
+      const freshTag = response.headers && response.headers.get ? response.headers.get("etag") : null;
+      if (freshTag) heldTag = freshTag;
       const doc = new DOMParser().parseFromString(await response.text(), "text/html");
       const dataEl = doc.getElementById("acta-data");
       if (!dataEl) return;

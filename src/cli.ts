@@ -81,9 +81,10 @@ import {
   exploreSurfaceStamp,
 } from "./explore.ts";
 import { renderAgoraHtml } from "./agora-page.ts";
+import { decisionsArchivePathOf, readDecisionsArchive, renderDecisionsHtml } from "./decisions-page.ts";
 import { caminhosPage } from "./caminhos-page.ts";
 import { epicosPage } from "./epicos-page.ts";
-import { serveLog, type WriteRoute } from "./serve.ts";
+import { fileVersion, serveLog, type WriteRoute } from "./serve.ts";
 import { ANSWER_PATH, answerRoute, answerUnfitness } from "./answer.ts";
 import { spawnFront } from "./spawn.ts";
 import { coordinatorWatch, readContext } from "./coordinator-watch.ts";
@@ -194,6 +195,26 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
         "/agora": (logPath) => {
           const records = new Log(logPath).readAll();
           return { html: renderAgoraHtml(logPath, records, { answerPath }), entries: records.length };
+        },
+        // The decisions page: what awaits the owner first, the
+        // recent answers below, the complete history folded
+        // under them, answering through the same endpoint the
+        // Agora uses (src/decisions-page.ts). The frozen archive
+        // beside the log, when one stands there, carries only
+        // what an import did not take into the log.
+        "/decisions": (logPath) => {
+          const records = new Log(logPath).readAll();
+          const archive = readDecisionsArchive(decisionsArchivePathOf(logPath));
+          // Two inputs, both in the version: the live log and the
+          // frozen archive beside it. The history is most of the
+          // page's weight and it changes with neither heartbeat,
+          // so a conditional poll over these two files is what
+          // keeps it off the owner's phone until something moves.
+          return {
+            html: renderDecisionsHtml(logPath, records, { answerPath, archive }),
+            entries: records.length,
+            version: fileVersion(logPath, decisionsArchivePathOf(logPath)),
+          };
         },
         // The trails reading: caminhos.json beside the log, read
         // fresh per request, not the fold (src/caminhos-page.ts).

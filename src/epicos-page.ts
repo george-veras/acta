@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { RenderedPage } from "./serve.ts";
+import { fileVersion, type RenderedPage } from "./serve.ts";
 import { surfaceStampOfPage } from "./explore.ts";
 import { LIVE_CLOCK_SCRIPT } from "./live-clock.ts";
 import { EPICOS_CSS, EPICOS_SCRIPT } from "./epicos-view.ts";
@@ -200,5 +200,12 @@ ${EPICOS_LIVE_SCRIPT}
 // entries figure.
 export function epicosPage(logPath: string): RenderedPage {
   const source = readEpicosSource(epicosPathOf(logPath));
-  return { html: renderEpicosHtml(source), entries: source.rows.length };
+  // This page folds the file beside the log, not the log, so it
+  // names that file as its version: a conditional poll must go
+  // stale when the board is rewritten, log moved or not.
+  return {
+    html: renderEpicosHtml(source),
+    entries: source.rows.length,
+    version: fileVersion(epicosPathOf(logPath)),
+  };
 }
