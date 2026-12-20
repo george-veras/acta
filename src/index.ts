@@ -1,4 +1,13 @@
-export { Acta, type ProposeResult, type SliceRead, type DeadlineStatus } from "./store.ts";
+export {
+  Acta,
+  type ProposeResult,
+  type SliceRead,
+  type DeadlineStatus,
+  type BatchTransition,
+  type BatchUnit,
+  type BatchUnitResult,
+  type BatchResult,
+} from "./store.ts";
 export {
   defineActa,
   type ActaConfig,
