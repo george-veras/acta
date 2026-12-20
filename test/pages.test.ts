@@ -1,7 +1,5 @@
-// DRAFT, NOT RUN. Prepared 2026-12-19 outside the Acta worktree
-// while execution in that tree waits on the owner's word. Move to
-// test/pages.test.ts, add it to the package.json test list, and
-// run it before trusting a single assertion here.
+// The --pages door: a hostile host module tries to shadow every
+// built-in route at once, and each one answers as itself.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";

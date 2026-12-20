@@ -50,8 +50,9 @@
 //   acta inspect <log.jsonl> [--json] [--out <page.html>]
 //   acta inspect <log.jsonl> --serve [--port N]
 //   acta explore <log.jsonl> [--out <page.html>]
-//   acta explore <log.jsonl> --serve [--port N] [--config <config.ts>]
-//     (with --config, the serve mounts POST /agora/answer: the
+//   acta explore <log.jsonl> --serve [--port N] [--config <config.ts>] [--pages <module.ts>]
+//     (with --pages, a host mounts its own read-only routes beside
+//     the built-ins; with --config, the serve mounts POST /agora/answer: the
 //     owner answers an open decision from the Agora page, written
 //     as decisionAnswered through the core, src/answer.ts)
 //   acta inspect --config <config.ts> --log <log.jsonl> [--tail 10]
@@ -190,6 +191,10 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
     // built-in page already speaks, so ETags and gzip come free.
     let hostPages: Record<string, LogRenderer> = {};
     const pagesPath = arg("--pages");
+    if (process.argv.includes("--pages") && (!pagesPath || pagesPath.startsWith("--"))) {
+      console.error("acta explore: --pages needs a module path");
+      process.exit(2);
+    }
     if (pagesPath) {
       const mod = await import(pathToFileURL(resolve(pagesPath)).href);
       const pages = mod.default ?? mod.pages;
@@ -249,14 +254,16 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
         // The epics board: epicos.json beside the log, read fresh
         // per request, not the fold (src/epicos-page.ts).
         "/epicos": epicosPage,
-        // Host routes only add new paths. The four built-in pages
-        // are filtered out of the host map here, and serve.ts
-        // dispatches write routes, /state.json, /events and /
-        // before it ever looks at this map, so a host cannot
-        // shadow any of them either.
+        // Host routes only add new paths. Every reserved name is
+        // filtered out of the host map here, including the write
+        // route, which only mounts with --config: a reserved name
+        // stays reserved even on a serve that is not using it.
+        // serve.ts also dispatches write routes, /state.json,
+        // /events and / before it ever looks at this map.
         ...Object.fromEntries(
           Object.entries(hostPages).filter(
-            ([route]) => !["/agora", "/decisions", "/caminhos", "/epicos"].includes(route),
+            ([route]) =>
+              !["/", "/agora", "/decisions", "/caminhos", "/epicos", "/state.json", "/events", ANSWER_PATH].includes(route),
           ),
         ),
       },
@@ -317,7 +324,7 @@ const configPath = arg("--config");
 const logPath = arg("--log");
 if (!command || !configPath || !logPath) {
   console.error(
-    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines|spawn|coordinator-watch> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...] [--record <record.json>] [--context <context.json>]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N] [--config <config.ts>]]; or acta backlog <log.jsonl> [--to <version>] [--now <iso>] [--json]",
+    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines|spawn|coordinator-watch> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...] [--record <record.json>] [--context <context.json>]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N] [--config <config.ts>] [--pages <module.ts>]]; or acta backlog <log.jsonl> [--to <version>] [--now <iso>] [--json]",
   );
   process.exit(2);
 }
