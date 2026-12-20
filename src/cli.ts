@@ -9,7 +9,10 @@
 // With --serve, either reading surface becomes a live page: a
 // localhost HTTP server that re-reads and re-folds the log on
 // every request, so the page always shows the log as it stands
-// at that second (src/serve.ts).
+// at that second (src/serve.ts). With --pages <module>, a host
+// mounts its own read-only routes beside the built-in readings
+// and never over them: the module default-exports a map of path
+// to renderer, and the framework ships only the door.
 // acta replay: fold the log and print the state at any version.
 // acta backlog: the verification backlog, a fold of the log alone
 // (src/backlog.ts): the deposits with no verification entry yet,
@@ -84,7 +87,7 @@ import { renderAgoraHtml } from "./agora-page.ts";
 import { decisionsArchivePathOf, readDecisionsArchive, renderDecisionsHtml } from "./decisions-page.ts";
 import { caminhosPage } from "./caminhos-page.ts";
 import { epicosPage } from "./epicos-page.ts";
-import { fileVersion, serveLog, type WriteRoute } from "./serve.ts";
+import { fileVersion, serveLog, type LogRenderer, type WriteRoute } from "./serve.ts";
 import { ANSWER_PATH, answerRoute, answerUnfitness } from "./answer.ts";
 import { spawnFront } from "./spawn.ts";
 import { coordinatorWatch, readContext } from "./coordinator-watch.ts";
@@ -178,6 +181,30 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
       writes = { [ANSWER_PATH]: answerRoute(answerConfig) };
       answerPath = ANSWER_PATH;
     }
+    // Host pages: --pages <module> mounts read-only routes a host
+    // owns, beside the built-in readings and never over them. The
+    // framework ships the door; what a host draws through it, and
+    // every word on that page, stays in the host's own repository.
+    // The module default-exports a map of path to renderer, the
+    // same (logPath) => { html, entries, version? } shape every
+    // built-in page already speaks, so ETags and gzip come free.
+    let hostPages: Record<string, LogRenderer> = {};
+    const pagesPath = arg("--pages");
+    if (pagesPath) {
+      const mod = await import(pathToFileURL(resolve(pagesPath)).href);
+      const pages = mod.default ?? mod.pages;
+      if (!pages || typeof pages !== "object") {
+        console.error(`acta explore: pages module at ${pagesPath} does not export a map of routes`);
+        process.exit(2);
+      }
+      for (const [route, renderer] of Object.entries(pages)) {
+        if (!route.startsWith("/") || typeof renderer !== "function") {
+          console.error(`acta explore: pages module route ${route} is not a path mapped to a renderer`);
+          process.exit(2);
+        }
+      }
+      hostPages = pages as Record<string, LogRenderer>;
+    }
     let surfaceStamp = "";
     serveLog(
       target,
@@ -222,6 +249,16 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
         // The epics board: epicos.json beside the log, read fresh
         // per request, not the fold (src/epicos-page.ts).
         "/epicos": epicosPage,
+        // Host routes only add new paths. The four built-in pages
+        // are filtered out of the host map here, and serve.ts
+        // dispatches write routes, /state.json, /events and /
+        // before it ever looks at this map, so a host cannot
+        // shadow any of them either.
+        ...Object.fromEntries(
+          Object.entries(hostPages).filter(
+            ([route]) => !["/agora", "/decisions", "/caminhos", "/epicos"].includes(route),
+          ),
+        ),
       },
       { writes },
     );
