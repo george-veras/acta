@@ -24,6 +24,15 @@
 // propose one transition, print the outcome as JSON, and exit:
 // exit 0 on a commit, 1 on a refusal (the reason is in the output),
 // 2 when an awaited verdict did not land within --timeout.
+// acta batch: apply a whole cadence of acts in one process, so
+// the boot fold is paid once instead of once per act. The input
+// document names units; a unit's transitions land together or
+// not at all, its deadlines register first, and a refused unit
+// comes back named without stopping the rest (the full contract
+// lives on proposeBatch in src/store.ts). Exit 0 when every unit
+// landed, 1 when any unit refused or was not attempted, 2 on
+// usage. The output is one JSON document: every unit by id, its
+// records or its refusal, and the version the batch left behind.
 // acta deadline: register a deadline against the log (the
 // embedder's registration act, S4) and print the outcome.
 // acta check-deadlines: the embedder's one clock act: write the
@@ -62,6 +71,12 @@
 //   acta call    --config <config.ts> --log <log.jsonl> --seat <seat>
 //                --transition <name> --payload '<json>'
 //                [--token <token>] [--await <t1,t2>] [--timeout <ms>]
+//   acta batch  --config <config.ts> --log <log.jsonl> --file <batch.json | ->
+//                (the document is {"units": [{"id": "...",
+//                "deadlines": [...], "transitions": [{"seat": "...",
+//                "transition": "...", "payload": ...}]}]}; --file -
+//                reads it from stdin, which is how a cadence that
+//                already holds the acts in memory should send them)
 //   acta deadline --config <config.ts> --log <log.jsonl> --name <name>
 //                --due <iso> --awaiting <transition> --expiry <transition>
 //                --seat <seat> [--match <k=v,k=v>] [--payload '<json>']
@@ -73,7 +88,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import type { ActaConfig } from "./config.ts";
-import { Acta } from "./store.ts";
+import { Acta, type BatchUnit } from "./store.ts";
 import { Log } from "./log.ts";
 import { startMcpServer } from "./mcp.ts";
 import { ActaClient, awaitTransition } from "./client.ts";
@@ -324,7 +339,7 @@ const configPath = arg("--config");
 const logPath = arg("--log");
 if (!command || !configPath || !logPath) {
   console.error(
-    "usage: acta <inspect|replay|serve|call|deadline|check-deadlines|spawn|coordinator-watch> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...] [--record <record.json>] [--context <context.json>]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N] [--config <config.ts>] [--pages <module.ts>]]; or acta backlog <log.jsonl> [--to <version>] [--now <iso>] [--json]",
+    "usage: acta <inspect|replay|serve|call|batch|deadline|check-deadlines|spawn|coordinator-watch> --config <config.ts> --log <log.jsonl> [--to N] [--tail N] [--seat S] [--transition T] [--payload JSON] [--await T1,T2] [--timeout MS] [--name N] [--due ISO] [--awaiting T] [--expiry T] [--match k=v,...] [--record <record.json>] [--context <context.json>]; or acta inspect <log.jsonl> [--json] [--out <page.html>] [--serve [--port N]]; or acta explore <log.jsonl> [--out <page.html>] [--serve [--port N] [--config <config.ts>] [--pages <module.ts>]]; or acta backlog <log.jsonl> [--to <version>] [--now <iso>] [--json]",
   );
   process.exit(2);
 }
@@ -391,6 +406,83 @@ if (command === "serve") {
   } finally {
     await client.close();
   }
+} else if (command === "batch") {
+  const file = arg("--file");
+  if (!file) {
+    console.error("acta batch needs --file <batch.json | ->, the units document");
+    process.exit(2);
+  }
+  let document: unknown;
+  try {
+    document = JSON.parse(file === "-" ? readFileSync(0, "utf8") : readFileSync(file, "utf8"));
+  } catch (caught) {
+    console.error(`acta batch: the document is unreadable as JSON: ${(caught as Error).message}`);
+    process.exit(2);
+  }
+  const units = (document as { units?: unknown })?.units;
+  if (!Array.isArray(units)) {
+    console.error('acta batch: the document must be {"units": [...]}, one entry per atomic unit');
+    process.exit(2);
+  }
+  // Shape is usage, not a store refusal: a malformed unit stops
+  // the command before anything boots, so a typo in unit nine
+  // cannot leave units one to eight committed behind a usage
+  // error the caller reads as "nothing ran".
+  for (const [index, unit] of units.entries()) {
+    const candidate = unit as BatchUnit;
+    const transitionsOk =
+      Array.isArray(candidate?.transitions) &&
+      candidate.transitions.every(
+        (item) =>
+          item &&
+          typeof item.seat === "string" &&
+          typeof item.transition === "string" &&
+          "payload" in item &&
+          (item.baseVersion === undefined || Number.isInteger(item.baseVersion)) &&
+          (item.token === undefined || typeof item.token === "string"),
+      );
+    const deadlinesOk =
+      candidate?.deadlines === undefined ||
+      (Array.isArray(candidate.deadlines) &&
+        candidate.deadlines.every(
+          (decl) =>
+            decl &&
+            typeof decl.name === "string" &&
+            typeof decl.dueAt === "string" &&
+            typeof decl.awaiting === "string" &&
+            typeof decl.expiryTransition === "string" &&
+            typeof decl.seat === "string" &&
+            (decl.matchPayload === undefined ||
+              (typeof decl.matchPayload === "object" &&
+                decl.matchPayload !== null &&
+                !Array.isArray(decl.matchPayload))),
+        ));
+    const idOk = candidate?.id === undefined || typeof candidate.id === "string";
+    if (!transitionsOk || !deadlinesOk || !idOk) {
+      console.error(
+        `acta batch: unit ${index}${candidate?.id ? ` ("${candidate.id}")` : ""} is malformed: it needs transitions of {seat, transition, payload} and, when present, deadlines of {name, dueAt, awaiting, expiryTransition, seat}`,
+      );
+      process.exit(2);
+    }
+  }
+  const ids = units.map((unit, index) => (unit as BatchUnit).id ?? String(index));
+  const duplicate = ids.find((id, index) => ids.indexOf(id) !== index);
+  if (duplicate !== undefined) {
+    console.error(`acta batch: two units share the id "${duplicate}", and the result would be ambiguous to match back`);
+    process.exit(2);
+  }
+  const acta = new Acta(config, { logPath });
+  const outcome = await acta.proposeBatch(units as BatchUnit[]);
+  await acta.settle();
+  // The version is re-read after the effects settle, because the
+  // batch's own tail is already old by then and a caller guarding
+  // its next batch with a stale number earns a refusal nobody can
+  // explain. No process.exit here either: a batch result echoes
+  // every record, the output routinely passes what a pipe buffer
+  // holds, and exiting on the next line would cut the document
+  // mid-string behind a success code.
+  console.log(JSON.stringify({ ...outcome, version: acta.currentVersion }));
+  process.exitCode = outcome.units.every((unit) => unit.ok) ? 0 : 1;
 } else if (command === "deadline") {
   const name = arg("--name");
   const dueAt = arg("--due");

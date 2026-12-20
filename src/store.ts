@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import type { ActaConfig, ApplyMeta, DeadlineDecl, EffectDecl } from "./config.ts";
 import { validate } from "./validate.ts";
 import { Log, atomicWriteFileSync, type LogRecord, type Snapshot } from "./log.ts";
@@ -13,6 +13,78 @@ function metaOf(record: LogRecord): ApplyMeta {
 export type ProposeResult =
   | { ok: true; version: number; record: LogRecord }
   | { ok: false; reason: string };
+
+// One transition inside a batch unit: the same facts propose()
+// takes, as data, so a whole cadence of acts can travel in one
+// document instead of one process per act.
+export interface BatchTransition {
+  seat: string;
+  transition: string;
+  payload: unknown;
+  // Judged against the staged version at this item's turn, which
+  // includes the items before it in the same unit. Most batch
+  // callers should omit it: the unit is already serialized against
+  // the true tail under the store lock.
+  baseVersion?: number;
+  token?: string;
+}
+
+// The unit is the atomicity boundary of a batch, and the caller
+// draws it: transitions that must land together or not at all (a
+// declaration and its deposit, say) go in one unit, independent
+// work goes in separate units so one refusal cannot take the rest
+// of the cadence down with it.
+export interface BatchUnit {
+  // The caller's name for this unit, echoed in the result so a
+  // refusal points at work, not at an index. Optional; the index
+  // stands in when it is absent.
+  id?: string;
+  // Deadlines register first and persist before any transition of
+  // the unit is judged, because a guard may legitimately read the
+  // deadline book from disk. A deadline whose unit later refuses
+  // stays in the book as a named orphan a retry can reuse; the
+  // reverse order would put a declaration in the log with no
+  // deadline guarding it, which is the defect deadlines exist to
+  // prevent.
+  deadlines?: DeadlineDecl[];
+  transitions: BatchTransition[];
+}
+
+export type BatchUnitResult =
+  | {
+      id: string;
+      ok: true;
+      deadlines: string[];
+      records: LogRecord[];
+    }
+  | {
+      id: string;
+      ok: false;
+      // Which half refused, and where. "deadline" and "transition"
+      // mean nothing of the unit's transitions reached the log.
+      // "append" is the one uncertain case: the write itself
+      // failed, so the log may or may not hold the unit, and the
+      // batch stops there because later versions would be guesses.
+      // "not-attempted" units never ran, for the same reason.
+      stage: "deadline" | "transition" | "append" | "persist" | "lock" | "not-attempted";
+      index?: number;
+      name?: string;
+      reason: string;
+      // Deadlines this unit registered before it refused. They are
+      // in the book, open, and a retry that knows about them can
+      // omit them instead of meeting a duplicate-name refusal.
+      deadlinesRegistered: string[];
+      // Present only when the unit's records reached the log and a
+      // sidecar persist failed behind them: the work landed, the
+      // bookkeeping did not, and the caller must not retry the unit
+      // as if nothing had happened.
+      records?: LogRecord[];
+    };
+
+export interface BatchResult {
+  units: BatchUnitResult[];
+  version: number;
+}
 
 export interface SliceRead {
   value: unknown;
@@ -88,6 +160,8 @@ export class Acta {
   private dlPath: string | null;
   private lockPath: string | null;
   private lockDepth: number;
+  private logSize: number | null;
+  private dlStamp: string | null;
 
   constructor(config: ActaConfig, options: ActaOptions = {}) {
     this.config = config;
@@ -115,6 +189,8 @@ export class Acta {
     this.dlBook = new Map();
     this.lockPath = options.logPath ? options.logPath + ".lock" : null;
     this.lockDepth = 0;
+    this.logSize = null;
+    this.dlStamp = null;
     // Boot is a critical section: the log and both sidecar books are
     // read under the store lock, so the snapshot this instance folds
     // is one no other writer is halfway through replacing. The lock
@@ -137,6 +213,7 @@ export class Acta {
       }
       if (this.log) {
         const existing = this.log.readAll();
+        this.logSize = this.log.size();
         if (existing.length > 0) {
           const replayed = Acta.replay(config, existing);
           this.state = replayed.state;
@@ -197,10 +274,28 @@ export class Acta {
   // losing commits from the folded state.
   private refreshFromDisk(): void {
     if (!this.log) return;
+    // The log only grows by appends, and every writer appends
+    // under this same lock, so an unchanged size under the lock
+    // proves no other writer committed since this instance last
+    // looked. Without the check, a batch of N units would parse
+    // the whole log N times to learn that nothing changed; the
+    // serve cache keys its folded state on the same fact from the
+    // read side. A same-size rewrite (a restored backup, say) is
+    // the named blind spot, and restarting the instance resolves
+    // it, exactly as it does for the serve.
+    // The deadline book gets its own stat, because registering a
+    // deadline appends nothing: an unchanged log does not prove an
+    // unchanged book, and a deadline this instance cannot see is a
+    // deposit it will not mark satisfied, which the next clock act
+    // then expires falsely. That hole predates the batch; a long
+    // batch only widened it from bad luck to design.
+    this.refreshDeadlinesIfChanged();
+    const size = this.log.size();
+    if (size !== null && size === this.logSize) return;
     const records = this.log.readAll();
+    this.logSize = size;
     if (records.length <= this.seq) return;
     this.refreshEffectsFromDisk();
-    this.refreshDeadlinesFromDisk();
     for (const record of records) {
       if (record.version <= this.version) continue;
       const decl = this.config.transitions[record.transition];
@@ -229,6 +324,20 @@ export class Acta {
     for (const [key, value] of Object.entries(parsed)) {
       if (!this.fxBook.has(key)) this.fxBook.set(key, value);
     }
+  }
+
+  private refreshDeadlinesIfChanged(): void {
+    if (!this.dlPath) return;
+    let stamp: string | null;
+    try {
+      const stat = statSync(this.dlPath);
+      stamp = `${stat.size}:${stat.mtimeMs}`;
+    } catch {
+      stamp = null;
+    }
+    if (stamp === this.dlStamp) return;
+    this.dlStamp = stamp;
+    if (stamp !== null) this.refreshDeadlinesFromDisk();
   }
 
   // Merge the on-disk deadline book into memory. A name this
@@ -331,6 +440,43 @@ export class Acta {
     // baseVersion check below, the guard, and the version and seq
     // this commit assigns are all read from the folded true tail.
     this.refreshFromDisk();
+    const staged = { ...this.state };
+    const outcome = this.stageTransition(
+      staged,
+      this.version,
+      this.seq,
+      seat,
+      transitionName,
+      payload,
+      baseVersion,
+      token,
+    );
+    if (!outcome.ok) return outcome;
+    this.appendRecords([outcome.record]);
+    this.state = staged;
+    this.version = outcome.record.version;
+    this.seq = outcome.record.seq;
+    this.markSatisfied(outcome.record);
+    this.scheduleEffects(outcome.record);
+    return { ok: true, version: this.version, record: outcome.record };
+  }
+
+  // Judge one transition against a staged state and, when it
+  // passes, fold it into that staging and return its record.
+  // Nothing here touches the disk or this instance's own state:
+  // the single-commit path stages one transition and appends it,
+  // a batch unit stages all of its transitions first, so a refusal
+  // at item three cannot leave items one and two in the log.
+  private stageTransition(
+    staged: Record<string, unknown>,
+    version: number,
+    seq: number,
+    seat: string,
+    transitionName: string,
+    payload: unknown,
+    baseVersion?: number,
+    token?: string,
+  ): ProposeResult {
     const decl = this.config.transitions[transitionName];
     if (!decl) return { ok: false, reason: `unknown transition "${transitionName}"` };
     if (!(seat in this.config.seats)) {
@@ -355,23 +501,23 @@ export class Acta {
         reason: `seat "${seat}" manifest does not include transition "${transitionName}"`,
       };
     }
-    if (baseVersion !== undefined && baseVersion !== this.version) {
+    if (baseVersion !== undefined && baseVersion !== version) {
       return {
         ok: false,
-        reason: `baseVersion ${baseVersion} does not match current version ${this.version}`,
+        reason: `baseVersion ${baseVersion} does not match current version ${version}`,
       };
     }
     const inputCheck = validate(payload, decl.input, "payload");
     if (!inputCheck.ok) {
       return { ok: false, reason: `invalid payload: ${inputCheck.errors.join("; ")}` };
     }
-    const current = this.state[decl.slice];
+    const current = staged[decl.slice];
     if (decl.guard) {
       const verdict = decl.guard(structuredClone(current), structuredClone(payload), {
-        state: structuredClone(this.state),
+        state: structuredClone(staged),
         seat,
         transition: transitionName,
-        version: this.version,
+        version,
       });
       if (verdict !== true) return { ok: false, reason: `guard refused: ${verdict}` };
     }
@@ -379,8 +525,8 @@ export class Acta {
     // commits carries exactly the seq, version and instant the
     // apply folded into the slice.
     const meta: ApplyMeta = {
-      seq: this.seq + 1,
-      version: this.version + 1,
+      seq: seq + 1,
+      version: version + 1,
       at: this.now().toISOString(),
       seat,
     };
@@ -400,15 +546,247 @@ export class Acta {
       transition: transitionName,
       slice: decl.slice,
       payload: structuredClone(payload),
-      baseVersion: this.version,
+      baseVersion: version,
     };
-    this.state[decl.slice] = next;
-    this.version = record.version;
-    this.seq = record.seq;
-    if (this.log) this.log.append(record);
-    this.markSatisfied(record);
-    this.scheduleEffects(record);
-    return { ok: true, version: this.version, record };
+    staged[decl.slice] = next;
+    return { ok: true, version: record.version, record };
+  }
+
+  // Append records as one write and remember the log's new size,
+  // so the next refresh can prove by stat that nothing else moved.
+  private appendRecords(records: LogRecord[]): void {
+    if (!this.log || records.length === 0) return;
+    this.log.appendMany(records);
+    this.logSize = this.log.size();
+  }
+
+  // Apply many units in this one process: the boot fold is paid
+  // once, however many acts the batch carries. That is the whole
+  // reason the method exists. A short-lived caller that proposes
+  // one transition per process re-folds the entire log per act,
+  // and the fold grows with the log forever; measured on a live
+  // log of 3,963 events it cost 6.7 seconds of CPU per act, so a
+  // cadence producing acts faster than one fold each could never
+  // catch up.
+  //
+  // The failure semantics are per unit, and they are the contract:
+  //
+  //   - A unit's transitions land together or not at all. They are
+  //     staged against a copy of the state and appended as one
+  //     write only when every item passed, so a half-declaration
+  //     cannot exist, not even when an apply throws.
+  //   - A refused unit does not stop the batch. The result names
+  //     the unit, the stage, the item and the reason, and later
+  //     units run against the state the refusal left untouched.
+  //   - Deadlines go first and persist, so a guard that reads the
+  //     deadline book sees them. A deadline refusal refuses its
+  //     unit before any transition is judged; deadlines registered
+  //     by a unit that later refuses stay open and are named in
+  //     the result for the retry.
+  //   - The batch stops only when continuing would be guessing: a
+  //     failed append (the log may or may not hold the unit) or a
+  //     lock another writer held past the timeout. Units after
+  //     that point come back "not-attempted", by name.
+  //
+  // Effects do not run between units. The batch holds the commit
+  // queue, effects write through that same queue, so settling
+  // mid-batch would deadlock; every unit is therefore judged
+  // without the effects of the units before it, and the effects
+  // land after the batch, together. Work that depends on an
+  // effect of earlier work belongs in a later batch, and the
+  // version this returns is the batch's own tail, before effects.
+  //
+  // The lock is taken per unit, never for the whole batch. A batch
+  // can run for seconds, the lock's stale bound is thirty, and a
+  // long batch holding the store would wall every other writer out
+  // and then get its own lock taken over as stale. Releasing
+  // between units is not enough on its own, because the gap is
+  // far shorter than a contender's retry and the batch would
+  // almost always win its own lock back, so a batch that has run
+  // a while pauses briefly with the lock free. Each unit still
+  // refreshes from the true tail inside its lock before it is
+  // judged, whoever wrote in between.
+  proposeBatch(units: BatchUnit[]): Promise<BatchResult> {
+    const run = () => this.commitBatch(units);
+    const result = this.queue.then(run, run);
+    this.queue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private async commitBatch(units: BatchUnit[]): Promise<BatchResult> {
+    const results: BatchUnitResult[] = [];
+    let stopped: string | null = null;
+    let lastPause = Date.now();
+    for (const [unitIndex, unit] of units.entries()) {
+      const id = unit.id ?? String(unitIndex);
+      if (stopped !== null) {
+        results.push({
+          id,
+          ok: false,
+          stage: "not-attempted",
+          reason: stopped,
+          deadlinesRegistered: [],
+        });
+        continue;
+      }
+      if (Date.now() - lastPause > 200) {
+        // The lock is free here. Ten milliseconds is two of a
+        // contender's retries, which is what makes the release
+        // between units a real chance to write instead of a
+        // formality the batch wins back.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        lastPause = Date.now();
+      }
+      let outcome: BatchUnitResult;
+      try {
+        outcome = this.withLock(() => this.commitUnitLocked(id, unit));
+      } catch (caught) {
+        if (caught instanceof LockTimeoutError) {
+          outcome = {
+            id,
+            ok: false,
+            stage: "lock",
+            reason: caught.message,
+            deadlinesRegistered: [],
+          };
+        } else {
+          throw caught;
+        }
+      }
+      results.push(outcome);
+      if (
+        !outcome.ok &&
+        (outcome.stage === "append" || outcome.stage === "persist" || outcome.stage === "lock")
+      ) {
+        stopped =
+          outcome.stage === "append"
+            ? `the batch stopped at unit "${id}" because its append failed and the log's tail is uncertain`
+            : outcome.stage === "persist"
+              ? `the batch stopped at unit "${id}" because a sidecar book would not persist`
+              : `the batch stopped at unit "${id}" because another writer held the store lock past the timeout`;
+      }
+    }
+    return { units: results, version: this.version };
+  }
+
+  private commitUnitLocked(id: string, unit: BatchUnit): BatchUnitResult {
+    this.refreshFromDisk();
+    const registered: string[] = [];
+    for (const [index, decl] of (unit.deadlines ?? []).entries()) {
+      let outcome: { ok: boolean; reason?: string };
+      try {
+        outcome = this.registerDeadlineLocked(decl);
+      } catch (caught) {
+        const message = caught instanceof Error ? caught.message : String(caught);
+        return {
+          id,
+          ok: false,
+          stage: "persist",
+          index,
+          name: decl.name,
+          reason: `the deadline book would not persist, and no transition of this unit was judged: ${message}`,
+          deadlinesRegistered: registered,
+        };
+      }
+      if (!outcome.ok) {
+        return {
+          id,
+          ok: false,
+          stage: "deadline",
+          index,
+          name: decl.name,
+          reason: outcome.reason ?? `deadline "${decl.name}" was refused`,
+          deadlinesRegistered: registered,
+        };
+      }
+      registered.push(decl.name);
+    }
+    const staged = { ...this.state };
+    let version = this.version;
+    let seq = this.seq;
+    const records: LogRecord[] = [];
+    for (const [index, item] of unit.transitions.entries()) {
+      let outcome: ProposeResult;
+      try {
+        outcome = this.stageTransition(
+          staged,
+          version,
+          seq,
+          item.seat,
+          item.transition,
+          item.payload,
+          item.baseVersion,
+          item.token,
+        );
+      } catch (caught) {
+        // A guard or apply that throws refuses its unit as data,
+        // with the error named. The staging is discarded whole,
+        // so the throw cannot leave half the unit anywhere.
+        const message = caught instanceof Error ? caught.message : String(caught);
+        return {
+          id,
+          ok: false,
+          stage: "transition",
+          index,
+          name: item.transition,
+          reason: `transition "${item.transition}" threw: ${message}`,
+          deadlinesRegistered: registered,
+        };
+      }
+      if (!outcome.ok) {
+        return {
+          id,
+          ok: false,
+          stage: "transition",
+          index,
+          name: item.transition,
+          reason: outcome.reason,
+          deadlinesRegistered: registered,
+        };
+      }
+      records.push(outcome.record);
+      version = outcome.record.version;
+      seq = outcome.record.seq;
+    }
+    try {
+      this.appendRecords(records);
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : String(caught);
+      return {
+        id,
+        ok: false,
+        stage: "append",
+        reason: `the append failed and the log may or may not hold this unit: ${message}`,
+        deadlinesRegistered: registered,
+      };
+    }
+    this.state = staged;
+    this.version = version;
+    this.seq = seq;
+    try {
+      for (const record of records) this.markSatisfied(record);
+    } catch (caught) {
+      // The records are in the log; only the bookkeeping failed.
+      // Saying so, with the records attached, is what keeps the
+      // caller from retrying landed work or reading a stack trace
+      // as "nothing ran". Effects still schedule: they are due for
+      // versions that exist, whatever the deadline book did.
+      for (const record of records) this.scheduleEffects(record);
+      const message = caught instanceof Error ? caught.message : String(caught);
+      return {
+        id,
+        ok: false,
+        stage: "persist",
+        reason: `the unit landed and the deadline book would not persist behind it: ${message}`,
+        deadlinesRegistered: registered,
+        records,
+      };
+    }
+    for (const record of records) this.scheduleEffects(record);
+    return { id, ok: true, deadlines: registered, records };
   }
 
   // Register a deadline against the current version. Refusals come
@@ -533,6 +911,8 @@ export class Acta {
       const all: Record<string, DeadlineRecord> = {};
       for (const [k, v] of this.dlBook) all[k] = v;
       atomicWriteFileSync(this.dlPath as string, JSON.stringify(all, null, 2) + "\n");
+      const stat = statSync(this.dlPath as string);
+      this.dlStamp = `${stat.size}:${stat.mtimeMs}`;
     });
   }
 

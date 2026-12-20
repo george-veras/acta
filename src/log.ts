@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 
 // Write a whole file so no reader ever sees it half written: the
 // contents land in a sibling temp file and rename over the target,
@@ -40,14 +40,51 @@ export class Log {
   }
 
   append(record: LogRecord): void {
-    appendFileSync(this.path, JSON.stringify(record) + "\n", "utf8");
+    this.appendMany([record]);
+  }
+
+  // One write for the whole unit: a reader either meets every
+  // record of the unit or, behind a crash mid-write, a torn tail
+  // it can name. Record-by-record appends would let a crash leave
+  // a clean-looking half unit in the log, which is worse, because
+  // nothing would mark it as incomplete.
+  appendMany(records: LogRecord[]): void {
+    if (records.length === 0) return;
+    appendFileSync(
+      this.path,
+      records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+      "utf8",
+    );
+  }
+
+  // The log's size, or null when it does not exist yet. Appends
+  // only grow it, so the store can prove by stat, under its lock,
+  // that no other writer committed since it last looked.
+  size(): number | null {
+    try {
+      return statSync(this.path).size;
+    } catch {
+      return null;
+    }
   }
 
   readAll(): LogRecord[] {
     if (!existsSync(this.path)) return [];
     const text = readFileSync(this.path, "utf8").trim();
     if (text === "") return [];
-    return text.split("\n").map((line) => JSON.parse(line) as LogRecord);
+    return text.split("\n").map((line, index) => {
+      try {
+        return JSON.parse(line) as LogRecord;
+      } catch (caught) {
+        // A crash or a full disk mid-append leaves a torn tail.
+        // Naming the file and the line is the difference between a
+        // repair and a SyntaxError every future boot dies on
+        // without saying where.
+        throw new Error(
+          `the log at ${this.path} line ${index + 1} is not valid JSON, which is what a torn append leaves behind: ${(caught as Error).message}`,
+        );
+      }
+    });
   }
 }
 
