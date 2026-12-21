@@ -47,6 +47,26 @@ import { surfaceStampOfPage } from "./explore.ts";
 // archive would still stand in the history, named as such, so
 // the reconciliation can never silently drop one.
 //
+// The weight, measured before it was cut: on 2026-12-20 this
+// page answered 5,190,363 bytes for two open decisions. The
+// open cards and their declarations were 20,981 of those bytes.
+// The rest was the whole log embedded as JSON (3,376,238, more
+// than half of it slices that are not decisions at all), the
+// frozen archive (605,616), and the complete history painted
+// again as server HTML (1,148,576) that the page's own script
+// threw away on its first render, while the live stream pushed
+// another five megabytes, uncompressed, on every checkpoint.
+// The queue is the job, so the queue is what travels now: the
+// server folds the board and embeds the open decisions whole,
+// the recent answers, and the history's count, summary and
+// stamp. The history itself lives at its own routes, as data
+// the page fetches when the reader opens the section and as a
+// standalone page for a reader without scripting, and the live
+// clock listens to the signal shape of the stream. A poll over
+// a moved log brings the small page again, never the history,
+// and a loaded history reloads only when a decision actually
+// changed and the section stands open.
+//
 // Nothing here is a second source. The board derives from the
 // records alone, folded fresh on every request and kept live by
 // the shared live clock, and answering writes through the one
@@ -1077,132 +1097,7 @@ function optionsHtml(values: string[], extra: string): string {
 }
 
 
-export interface DecisionsPageOptions {
-  answerPath?: string | null;
-  archive?: DecisionsArchive | null;
-}
-
-export function renderDecisionsHtml(
-  logPath: string,
-  records: LogRecord[],
-  options: DecisionsPageOptions = {},
-): string {
-  const answer = options.answerPath ?? null;
-  const archive = options.archive ?? null;
-  const data = JSON.stringify({ logPath, records, answer, archive }).replaceAll("<", "\\u003c");
-  const script = `${BOARD_SCRIPT}
-${HISTORY_SCRIPT}
-let dpRows = [];
-function dpFilter() {
-  return {
-    text: document.getElementById("dp-q").value || "",
-    area: document.getElementById("dp-area").value || "",
-    month: document.getElementById("dp-month").value || "",
-    provenance: document.getElementById("dp-prov").value || "",
-  };
-}
-function dpFillSelect(id, values, keep) {
-  const el = document.getElementById(id);
-  const first = el.options.length ? el.options[0].outerHTML : "";
-  const extra = id === "dp-area" && dpHistoryFacets(dpRows).hasNoArea
-    ? '<option value="__none">(no area recorded)</option>' : "";
-  el.innerHTML = first + extra + values.map((v) => '<option value="' + dpEsc(v) + '">' + dpEsc(v) + "</option>").join("");
-  el.value = [...el.options].some((o) => o.value === keep) ? keep : "";
-}
-function dpApplyFilter() {
-  const shown = dpRows.filter((row) => dpHistoryMatches(row, dpFilter()));
-  document.getElementById("dp-history-list").innerHTML = dpHistoryHtml(shown);
-  document.getElementById("dp-history-count").textContent =
-    shown.length + " of " + dpRows.length + " answered decisions shown";
-}
-function dpRenderHistory(board) {
-  const keep = dpFilter();
-  dpRows = dpHistoryRows(board.answered, DATA.archive || null);
-  const facets = dpHistoryFacets(dpRows);
-  dpFillSelect("dp-area", facets.areas, keep.area);
-  dpFillSelect("dp-month", facets.months, keep.month);
-  document.getElementById("dp-history-summary").innerHTML = dpHistorySummaryHtml(dpRows, DATA.archive || null);
-  document.getElementById("dp-history-title").textContent =
-    "Complete history (" + dpRows.length + " answered decisions)";
-  dpApplyFilter();
-}
-for (const id of ["dp-q", "dp-area", "dp-month", "dp-prov"]) {
-  const el = document.getElementById(id);
-  if (el && typeof el.addEventListener === "function") {
-    el.addEventListener("input", dpApplyFilter);
-    el.addEventListener("change", dpApplyFilter);
-  }
-}
-function render(records) {
-  const board = decisionBoard(records);
-  document.getElementById("entries-line").textContent =
-    records.length + " entries \\u00b7 version " + (records.length ? records[records.length - 1].version : 0)
-    + " \\u00b7 " + board.open.length + (board.open.length === 1 ? " decision awaits you" : " decisions await you");
-  document.getElementById("dp-awaiting-title").textContent = awaitingHeading(board.open, board.waits);
-  document.getElementById("dp-awaiting-summary").textContent = awaitingSummary(board.waits);
-  document.getElementById("dp-open").innerHTML = openBlockHtml(board.open, DATA.answer || null, Date.now(), board.waits);
-  document.getElementById("dp-waits").innerHTML = waitsBlockHtml(board.waits, board.clearedWaits, Date.now());
-  document.getElementById("dp-recent").innerHTML = recentBlockHtml(board.recent);
-  dpRenderHistory(board);
-}
-document.getElementById("dp-answer-line").textContent = DATA.answer
-  ? "Tap an option to answer: the serve writes decisionAnswered to the log through the core, under the coordinator seat, and witnesses the tap. Once written, the answer stands and cannot be changed here."
-  : "Answering is not mounted on this serve (it needs --config), so this page reads only and offers no button.";
-function dpAnswerClick(event) {
-  const button = event.target && event.target.closest ? event.target.closest("button[data-dp-answer]") : null;
-  if (!button || !DATA.answer) return;
-  const decision = button.getAttribute("data-decision");
-  const option = button.getAttribute("data-option");
-  const label = button.getAttribute("data-label") || option;
-  if (typeof confirm === "function"
-    && !confirm("Answer " + decision + " with \\u201c" + label + "\\u201d? Once written to the log, the answer stands.")) return;
-  const card = button.closest(".dp-card");
-  const status = card ? card.querySelector(".dp-status") : null;
-  const buttons = card ? Array.from(card.querySelectorAll("button[data-dp-answer]")) : [button];
-  buttons.forEach((b) => { b.disabled = true; });
-  if (status) status.textContent = "writing the answer to the log\\u2026";
-  fetch(DATA.answer, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ decision, option }),
-  })
-    .then((response) => response.json().catch(() => ({
-      ok: false, refusal: "bad-response", reason: "the serve answered " + response.status + " with no JSON body",
-    })))
-    .then((result) => {
-      if (result.ok) {
-        // The server already re-read the log after the write; a
-        // fresh page is the same honesty here, folded anew.
-        if (status) status.textContent = "answered at seq " + result.seq + ", reloading the fold\\u2026";
-        location.reload();
-        return;
-      }
-      buttons.forEach((b) => { b.disabled = false; });
-      if (status) status.textContent = "refused (" + result.refusal + "): " + result.reason;
-    })
-    .catch((error) => {
-      buttons.forEach((b) => { b.disabled = false; });
-      if (status) status.textContent = "the answer did not reach the serve: " + (error && error.message ? error.message : String(error));
-    });
-}
-if (typeof document.addEventListener === "function") document.addEventListener("click", dpAnswerClick);
-let records = DATA.records;
-render(records);
-${LIVE_CLOCK_SCRIPT}startLiveClock({
-  currentRecords: () => records,
-  accept: (fresh) => { records = fresh; render(records); },
-  atTop: () => window.scrollY <= 4,
-  beforeReload: () => {},
-});
-`;
-  const raw = `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>acta decisions: ${esc(logPath)}</title>
-<style>
-  body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+const DECISIONS_CSS = `  body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
          margin: 1.5rem auto; max-width: 52rem; padding: 0 1rem; color: #1a1a1a;
          background: #fdfdfc; line-height: 1.5; }
   h1 { font-size: 1.25rem; font-weight: 600; }
@@ -1250,7 +1145,300 @@ ${LIVE_CLOCK_SCRIPT}startLiveClock({
   .dp-controls input { flex: 1 1 14rem; }
   details.dp-history > summary { cursor: pointer; font-weight: 600; font-size: 1rem;
     padding: 0.6rem 0; }
-  .dp-hist details summary { cursor: pointer; color: #555; font-size: 0.85rem; }
+  .dp-hist details summary { cursor: pointer; color: #555; font-size: 0.85rem; }`;
+
+export const DECISIONS_HISTORY_PATH = "/decisions/history";
+export const DECISIONS_HISTORY_DATA_PATH = "/decisions/history-data";
+
+// What the history is made of, named so a page can tell a stale
+// copy from a current one without fetching it: the last record
+// that could have changed a history row (an answer, an execution,
+// a discharge; a declaration alone changes no row), and the
+// frozen archive's own identity. The log moves on every
+// checkpoint, and this stamp does not, which is the whole point.
+export function decisionsHistoryStamp(
+  records: LogRecord[],
+  archive: DecisionsArchive | null,
+): string {
+  let last = 0;
+  for (const record of records) {
+    if (
+      record.slice === "decisions" &&
+      ["decisionAnswered", "decisionExecuted", "decisionDischarged"].includes(record.transition)
+    ) {
+      last = Math.max(last, record.seq);
+    }
+  }
+  return JSON.stringify([
+    last,
+    archive ? archive.status : "none",
+    archive ? archive.frozenAt : "",
+    archive ? archive.decisions.length : 0,
+  ]);
+}
+
+export interface DecisionsHistoryData {
+  entries: number;
+  stamp: string;
+  answered: BoardAnswered[];
+  archive: DecisionsArchive | null;
+}
+
+// The history as data, one form of it: every answered decision
+// the fold holds, plus the frozen archive the import left
+// behind. The page derives and searches the rows with the same
+// HISTORY_SCRIPT the server compiles for the standalone page,
+// so the two readings cannot drift.
+export function decisionsHistoryData(
+  records: LogRecord[],
+  archive: DecisionsArchive | null = null,
+): DecisionsHistoryData {
+  return {
+    entries: records.length,
+    stamp: decisionsHistoryStamp(records, archive),
+    answered: decisionBoard(records).answered,
+    archive,
+  };
+}
+
+export interface DecisionsPageOptions {
+  answerPath?: string | null;
+  archive?: DecisionsArchive | null;
+  historyPath?: string;
+  historyDataPath?: string;
+}
+
+export function renderDecisionsHtml(
+  logPath: string,
+  records: LogRecord[],
+  options: DecisionsPageOptions = {},
+): string {
+  const answer = options.answerPath ?? null;
+  const archive = options.archive ?? null;
+  const historyPath = options.historyPath ?? DECISIONS_HISTORY_PATH;
+  const historyDataPath = options.historyDataPath ?? DECISIONS_HISTORY_DATA_PATH;
+  const board = decisionBoard(records);
+  const rows = historyRows(board.answered, archive);
+  const facets = historyFacets(rows);
+  // The queue, and the history's name rather than the history.
+  // An open decision travels whole here, question, detail,
+  // options and suggestion, because nothing about the cut may
+  // touch what awaits the owner.
+  const data = JSON.stringify({
+    logPath,
+    entries: records.length,
+    version: records.length ? records[records.length - 1].version : 0,
+    answer,
+    board: {
+      open: board.open,
+      // The waits in the owner's name are queue, not history:
+      // they travel whole with the open decisions, and the
+      // cleared ones the board still shows travel with them.
+      waits: board.waits,
+      clearedWaits: board.clearedWaits,
+      // The recent block shows the choice and the question it
+      // answered; the detail and the options belong to the
+      // history, and they travel with it.
+      recent: board.recent.map((d) => ({
+        decision: d.decision,
+        question: d.question,
+        label: d.label,
+        answeredAt: d.answeredAt,
+        answeredSeq: d.answeredSeq,
+        source: d.source,
+        outcome: d.outcome,
+      })),
+    },
+    history: {
+      count: rows.length,
+      stamp: decisionsHistoryStamp(records, archive),
+      summaryHtml: historySummaryHtml(rows, archive),
+      path: historyPath,
+      dataPath: historyDataPath,
+    },
+  }).replaceAll("<", "\\u003c");
+  const script = `${BOARD_SCRIPT}
+${HISTORY_SCRIPT}
+let dpRows = [];
+let dpData = DATA;
+// The history this page holds, by the stamp the server named for
+// it. Null means the section has not been opened, which is the
+// state the queue loads in.
+let dpHistoryStamp = null;
+let dpHistoryLoading = false;
+function dpFilter() {
+  return {
+    text: document.getElementById("dp-q").value || "",
+    area: document.getElementById("dp-area").value || "",
+    month: document.getElementById("dp-month").value || "",
+    provenance: document.getElementById("dp-prov").value || "",
+  };
+}
+function dpFillSelect(id, values, keep) {
+  const el = document.getElementById(id);
+  const first = el.options.length ? el.options[0].outerHTML : "";
+  const extra = id === "dp-area" && dpHistoryFacets(dpRows).hasNoArea
+    ? '<option value="__none">(no area recorded)</option>' : "";
+  el.innerHTML = first + extra + values.map((v) => '<option value="' + dpEsc(v) + '">' + dpEsc(v) + "</option>").join("");
+  el.value = [...el.options].some((o) => o.value === keep) ? keep : "";
+}
+function dpApplyFilter() {
+  if (!dpHistoryStamp) return;
+  const shown = dpRows.filter((row) => dpHistoryMatches(row, dpFilter()));
+  document.getElementById("dp-history-list").innerHTML = dpHistoryHtml(shown);
+  document.getElementById("dp-history-count").textContent =
+    shown.length + " of " + dpRows.length + " answered decisions shown";
+}
+function dpHistoryPlaceholder(note) {
+  document.getElementById("dp-history-count").textContent = "";
+  document.getElementById("dp-history-list").innerHTML =
+    '<p class="meta">' + dpEsc(note) + ' <button type="button" id="dp-history-load">Load the history</button>'
+    + ' <a href="' + dpEsc(dpData.history.path) + '">Or read it as its own page</a>.</p>';
+}
+function dpLoadHistory() {
+  if (dpHistoryLoading || dpHistoryStamp === dpData.history.stamp) return;
+  dpHistoryLoading = true;
+  const wanted = dpData.history.stamp;
+  document.getElementById("dp-history-count").textContent =
+    "loading " + dpData.history.count + " answered decisions\\u2026";
+  // No no-store here: the serve tags this body by the log and the
+  // archive, so a reader who opens the section again over the
+  // same inputs revalidates instead of pulling it whole.
+  fetch(dpData.history.dataPath)
+    .then((response) => {
+      if (!response.ok) throw new Error("the serve answered " + response.status);
+      return response.json();
+    })
+    .then((fresh) => {
+      const keep = dpFilter();
+      dpRows = dpHistoryRows(fresh.answered, fresh.archive || null);
+      dpHistoryStamp = fresh.stamp;
+      const facets = dpHistoryFacets(dpRows);
+      dpFillSelect("dp-area", facets.areas, keep.area);
+      dpFillSelect("dp-month", facets.months, keep.month);
+      document.getElementById("dp-history-summary").innerHTML =
+        dpHistorySummaryHtml(dpRows, fresh.archive || null);
+      document.getElementById("dp-history-title").textContent =
+        "Complete history (" + dpRows.length + " answered decisions)";
+      dpApplyFilter();
+      // A decision changed while this was on the wire, and the
+      // section stands open: the copy just painted is already
+      // behind, so it is fetched once more rather than left to
+      // claim it is complete.
+      dpHistoryLoading = false;
+      if (dpData.history.stamp !== dpHistoryStamp && wanted !== dpData.history.stamp
+        && document.getElementById("dp-history").open) dpLoadHistory();
+    })
+    .catch((error) => {
+      dpHistoryLoading = false;
+      dpHistoryPlaceholder("The history did not reach this page: "
+        + (error && error.message ? error.message : String(error)) + ".");
+    });
+}
+for (const id of ["dp-q", "dp-area", "dp-month", "dp-prov"]) {
+  const el = document.getElementById(id);
+  if (el && typeof el.addEventListener === "function") {
+    el.addEventListener("input", dpApplyFilter);
+    el.addEventListener("change", dpApplyFilter);
+  }
+}
+const dpHistorySection = document.getElementById("dp-history");
+if (dpHistorySection && typeof dpHistorySection.addEventListener === "function") {
+  dpHistorySection.addEventListener("toggle", () => { if (dpHistorySection.open) dpLoadHistory(); });
+}
+if (typeof document.addEventListener === "function") {
+  document.addEventListener("click", (event) => {
+    if (event.target && event.target.id === "dp-history-load") dpLoadHistory();
+  });
+}
+function render(data) {
+  const board = data.board;
+  document.getElementById("entries-line").textContent =
+    data.entries + " entries \\u00b7 version " + data.version
+    + " \\u00b7 " + board.open.length + (board.open.length === 1 ? " decision awaits you" : " decisions await you");
+  document.getElementById("dp-awaiting-title").textContent = awaitingHeading(board.open, board.waits);
+  document.getElementById("dp-awaiting-summary").textContent = awaitingSummary(board.waits);
+  document.getElementById("dp-open").innerHTML = openBlockHtml(board.open, data.answer || null, Date.now(), board.waits);
+  document.getElementById("dp-waits").innerHTML = waitsBlockHtml(board.waits, board.clearedWaits, Date.now());
+  document.getElementById("dp-recent").innerHTML = recentBlockHtml(board.recent);
+  document.getElementById("dp-history-title").textContent =
+    "Complete history (" + data.history.count + " answered decisions)";
+  if (dpHistoryStamp === data.history.stamp) return;
+  // The history is not here, or the copy here fell behind a
+  // decision. Open, it reloads, because a reader looking at it
+  // deserves the decision that just landed. Shut, it lets the
+  // stale copy go and names the count, because a poll must never
+  // pull the history to keep a closed section warm.
+  if (dpHistorySection && dpHistorySection.open && dpHistoryStamp) { dpLoadHistory(); return; }
+  dpHistoryStamp = null;
+  dpRows = [];
+  document.getElementById("dp-history-summary").innerHTML = data.history.summaryHtml;
+  if (!dpHistoryLoading) {
+    dpHistoryPlaceholder("The " + data.history.count + " answered decisions load when you open this section, so the queue above never waits for them.");
+  }
+}
+document.getElementById("dp-answer-line").textContent = dpData.answer
+  ? "Tap an option to answer: the serve writes decisionAnswered to the log through the core, under the coordinator seat, and witnesses the tap. Once written, the answer stands and cannot be changed here."
+  : "Answering is not mounted on this serve (it needs --config), so this page reads only and offers no button.";
+function dpAnswerClick(event) {
+  const button = event.target && event.target.closest ? event.target.closest("button[data-dp-answer]") : null;
+  if (!button || !dpData.answer) return;
+  const decision = button.getAttribute("data-decision");
+  const option = button.getAttribute("data-option");
+  const label = button.getAttribute("data-label") || option;
+  if (typeof confirm === "function"
+    && !confirm("Answer " + decision + " with \\u201c" + label + "\\u201d? Once written to the log, the answer stands.")) return;
+  const card = button.closest(".dp-card");
+  const status = card ? card.querySelector(".dp-status") : null;
+  const buttons = card ? Array.from(card.querySelectorAll("button[data-dp-answer]")) : [button];
+  buttons.forEach((b) => { b.disabled = true; });
+  if (status) status.textContent = "writing the answer to the log\\u2026";
+  fetch(dpData.answer, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ decision, option }),
+  })
+    .then((response) => response.json().catch(() => ({
+      ok: false, refusal: "bad-response", reason: "the serve answered " + response.status + " with no JSON body",
+    })))
+    .then((result) => {
+      if (result.ok) {
+        // The server already re-read the log after the write; a
+        // fresh page is the same honesty here, folded anew.
+        if (status) status.textContent = "answered at seq " + result.seq + ", reloading the fold\\u2026";
+        location.reload();
+        return;
+      }
+      buttons.forEach((b) => { b.disabled = false; });
+      if (status) status.textContent = "refused (" + result.refusal + "): " + result.reason;
+    })
+    .catch((error) => {
+      buttons.forEach((b) => { b.disabled = false; });
+      if (status) status.textContent = "the answer did not reach the serve: " + (error && error.message ? error.message : String(error));
+    });
+}
+if (typeof document.addEventListener === "function") document.addEventListener("click", dpAnswerClick);
+render(dpData);
+${LIVE_CLOCK_SCRIPT}startLiveClock({
+  eventsPath: "/events?shape=signal",
+  currentEntries: () => dpData.entries,
+  acceptData: (fresh) => {
+    if (!fresh || !fresh.board || !fresh.history) return;
+    dpData = fresh;
+    render(dpData);
+  },
+  atTop: () => window.scrollY <= 4,
+  beforeReload: () => {},
+});
+`;
+  const raw = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>acta decisions: ${esc(logPath)}</title>
+<style>
+${DECISIONS_CSS}
 </style>
 </head>
 <body>
@@ -1276,7 +1464,7 @@ ${LIVE_CLOCK_SCRIPT}startLiveClock({
 <select id="dp-prov" aria-label="Provenance"><option value="">All provenance</option><option value="panel">Imported from the old panel</option><option value="log">Born in the log</option><option value="archive-only">Only in the archive</option></select>
 </div>
 <p class="meta" id="dp-history-count"></p>
-<noscript><p class="meta">Search needs scripting; the complete history stands below either way, newest first.</p></noscript>
+<noscript><p class="meta">Search needs scripting, and so does loading the history into this section. The history itself does not: <a href="${esc(historyPath)}">read the complete history as its own page</a>, newest first.</p></noscript>
 <div id="dp-history-list"></div>
 </details></section>
 <script type="application/json" id="acta-data">${data}</script>
@@ -1288,13 +1476,13 @@ ${script}
 </html>
 `;
   const stamp = surfaceStampOfPage(raw, data, esc(logPath), records.length);
-  const board = decisionBoard(records);
-  const rows = historyRows(board.answered, archive);
-  const facets = historyFacets(rows);
   // First paint on the server, read-only, so the page stands with
   // scripting off; the script re-renders it live on load. The
-  // history paints whole inside its folded details, so no script
-  // stands between the reader and a decision from last year.
+  // queue paints whole here, because the queue is the job. The
+  // history paints its count, its summary and its controls, and
+  // names where it lives: no script stands between the reader
+  // and a decision from last year, since the standalone page
+  // carries the whole of it without one.
   // Function replacers throughout: a decision's own text may
   // carry a dollar sign, and a string replacement would read it
   // as a pattern.
@@ -1319,8 +1507,45 @@ ${script}
       `<select id="dp-month" aria-label="Period"><option value="">All periods</option>${optionsHtml(facets.months, "")}</select>`,
     )
     .replace(
-      '<p class="meta" id="dp-history-count"></p>',
-      `<p class="meta" id="dp-history-count">${rows.length} of ${rows.length} answered decisions shown</p>`,
-    )
-    .replace('<div id="dp-history-list"></div>', () => `<div id="dp-history-list">${historyHtml(rows)}</div>`);
+      '<div id="dp-history-list"></div>',
+      () =>
+        `<div id="dp-history-list"><p class="meta">The ${rows.length} answered decisions load when you open this section, so the queue above never waits for them. <a href="${esc(historyPath)}">Or read the history as its own page</a>.</p></div>`,
+    );
+}
+
+// The complete history as its own page, server-rendered whole and
+// carrying no script at all. It is the reading for a browser
+// without scripting and for anybody who wants the history in one
+// document, and it derives its rows with the same compiled form
+// the decisions page fetches as data, so the two cannot disagree
+// about a row. It is heavy, honestly and on purpose: it travels
+// only when a reader asks for the history itself.
+export function renderDecisionsHistoryHtml(
+  logPath: string,
+  records: LogRecord[],
+  options: { archive?: DecisionsArchive | null; decisionsPath?: string } = {},
+): string {
+  const archive = options.archive ?? null;
+  const decisionsPath = options.decisionsPath ?? "/decisions";
+  const rows = historyRows(decisionBoard(records).answered, archive);
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>acta decisions history: ${esc(logPath)}</title>
+<style>
+${DECISIONS_CSS}
+</style>
+</head>
+<body>
+<h1>acta decisions, complete history (${rows.length} answered decisions)</h1>
+<nav class="meta"><a href="${esc(decisionsPath)}">what awaits you</a> · <a href="/">explore</a> · <a href="/agora">agora</a></nav>
+<p class="meta">log: ${esc(logPath)}</p>
+<div id="dp-history-summary">${historySummaryHtml(rows, archive)}</div>
+<p class="meta" id="dp-history-count">${rows.length} of ${rows.length} answered decisions shown, newest first. Searching and filtering live on the decisions page, where this history loads when you open its section.</p>
+<div id="dp-history-list">${historyHtml(rows)}</div>
+</body>
+</html>
+`;
 }

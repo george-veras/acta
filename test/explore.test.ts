@@ -316,7 +316,8 @@ test("the live page reloads itself when its code is stale, restoring the reader'
 
 test("the live page streams: it opens the events stream and keeps the poll as the floor under it", () => {
   const page = renderExploreHtml("/tmp/operation.jsonl", WORK_LOG, { live: true });
-  assert.ok(page.includes('new EventSource("/events")'), "the page never opens the stream");
+  assert.ok(page.includes('new EventSource(hooks.eventsPath || "/events")'), "the page never opens the stream");
+  assert.ok(!page.includes("shape=signal"), "a page that renders the records asked for the signal alone");
   assert.ok(page.includes("function acceptFresh(fresh)"), "the page has no shared fold acceptance");
   assert.ok(page.includes("function startLiveClock(hooks)"), "the shared live clock is missing");
   assert.ok(page.includes("envelope.records"), "the page ignores the records the envelope carries");

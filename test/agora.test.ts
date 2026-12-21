@@ -85,6 +85,7 @@ test("the page carries the board sections and the stream wiring", () => {
   for (const id of ["agora-now", "agora-tasks", "agora-fronts", "agora-sessions", "agora-feed"]) {
     assert.ok(page.includes(`id="${id}"`), `section ${id} missing`);
   }
-  assert.ok(page.includes('new EventSource("/events")'), "the page never opens the stream");
+  assert.ok(page.includes('new EventSource(hooks.eventsPath || "/events")'), "the page never opens the stream");
+  assert.ok(!page.includes("shape=signal"), "a page that renders the records asked for the signal alone");
   assert.ok(page.includes("function board(records)"), "the page carries no board derivation");
 });

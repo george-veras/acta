@@ -91,14 +91,20 @@ class Harness {
   sentTags: Array<string | undefined> = [];
   current: Rec[] = recs(3);
   accepted: number[] = [];
+  // The data-page shape: no records held, a count and the
+  // embedded data of a refetch.
+  dataPage = false;
+  entries = 3;
+  acceptedData: number[] = [];
   reloads = 0;
   top = true;
   seal = { textContent: "" };
   intervals: Array<{ fn: () => void; ms: number }> = [];
   onVisible: (() => void) | null = null;
 
-  constructor(pageTag: string | null = null) {
+  constructor(pageTag: string | null = null, dataPage = false) {
     const h = this;
+    h.dataPage = dataPage;
     h.pageTag = pageTag;
     h.serverTag = pageTag;
     const RealDate = Date;
@@ -135,7 +141,9 @@ class Harness {
       parseFromString() {
         return {
           getElementById: (id: string) =>
-            id === "acta-data" ? { textContent: JSON.stringify({ records: h.served.records }) } : null,
+            id === "acta-data"
+              ? { textContent: JSON.stringify(h.dataPage ? { entries: h.served.records.length, board: { open: [] } } : { records: h.served.records }) }
+              : null,
           querySelector: () => ({ content: h.served.surface }),
         };
       }
@@ -183,15 +191,28 @@ class Harness {
     const script = new Function(...Object.keys(sandbox), `${LIVE_CLOCK_SCRIPT}\nreturn { startLiveClock };`)(
       ...Object.values(sandbox),
     );
-    script.startLiveClock({
-      currentRecords: () => h.current,
-      accept: (fresh: Rec[]) => {
-        h.current = fresh;
-        h.accepted.push(fresh.length);
-      },
-      atTop: () => h.top,
-      beforeReload: () => {},
-    });
+    script.startLiveClock(
+      h.dataPage
+        ? {
+            eventsPath: "/events?shape=signal",
+            currentEntries: () => h.entries,
+            acceptData: (fresh: { entries: number }) => {
+              h.entries = fresh.entries;
+              h.acceptedData.push(fresh.entries);
+            },
+            atTop: () => h.top,
+            beforeReload: () => {},
+          }
+        : {
+            currentRecords: () => h.current,
+            accept: (fresh: Rec[]) => {
+              h.current = fresh;
+              h.accepted.push(fresh.length);
+            },
+            atTop: () => h.top,
+            beforeReload: () => {},
+          },
+    );
   }
 
   async settle(): Promise<void> {
@@ -293,7 +314,7 @@ test("both live pages embed the one script and no drifted copy; the Agora page g
     assert.ok(page.includes("startLiveClock({"), "the page never starts the clock");
     assert.ok(!page.includes("startPolling"), "a drifted poll copy remains");
     assert.ok(!page.includes("EventSource.CLOSED"), "the CLOSED-only gate remains");
-    assert.equal(page.split('new EventSource("/events")').length, 2, "more than one stream opener");
+    assert.equal(page.split("new EventSource(").length, 2, "more than one stream opener");
   }
   const still = renderExploreHtml("/tmp/operation.jsonl", [one]);
   assert.ok(!still.includes("startLiveClock") && !still.includes("LIVE_HEARTBEAT_MS"), "the static form carries the clock");
@@ -324,4 +345,32 @@ test("the poll is conditional: a 304 keeps the page live with no DOM work, a mov
   await h.tick();
   assert.equal(h.sentTags.at(-1), 'W/"boot-decisions-bbb"', "the clock kept polling with the stale tag");
   assert.deepEqual(h.accepted, [4], "the still fold rendered again");
+});
+
+test("a data page wakes on the signal alone: a moved count refetches its own body, a still one costs nothing", async () => {
+  const h = new Harness('W/"boot-decisions-aaa"', true);
+  assert.equal(h.sources[0].url, "/events?shape=signal", "the data page opened the full envelope");
+  // The connect signal names the count the page already holds.
+  h.sources[0].emit("message", { signal: true, entries: 3 });
+  await h.settle();
+  assert.equal(h.fetches, 0, "a still signal refetched");
+  // The log moves. The signal carries none of it, so the page
+  // answers with its conditional refetch and renders the data
+  // that body embeds.
+  h.serverTag = 'W/"boot-decisions-bbb"';
+  h.served.records = recs(4);
+  h.sources[0].emit("message", { signal: true, entries: 4 });
+  await h.settle();
+  assert.equal(h.fetches, 1);
+  assert.deepEqual(h.acceptedData, [4]);
+  assert.deepEqual(h.accepted, [], "records were accepted by a page that holds none");
+  // The poll floor over the still log is a 304 with no render,
+  // and a ping naming the held count does not refetch either.
+  h.now = T + 5000;
+  await h.tick();
+  assert.deepEqual(h.acceptedData, [4], "a 304 rendered something");
+  const fetches = h.fetches;
+  h.sources[0].emit("ping", { ping: true, entries: 4 });
+  await h.settle();
+  assert.equal(h.fetches, fetches, "a ping matching the page refetched");
 });
