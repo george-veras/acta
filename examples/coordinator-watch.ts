@@ -151,9 +151,10 @@ function findDeclaration(slice: unknown, task: string): WorkRecord | undefined {
 //     and the coordinator seat cannot write either one. Nobody
 //     discharges a task on their own word that it died.
 //   - The discharge cites some other task's missed deadline.
-//     Refused by name: a deposit-missed proof must be exactly
-//     "<worker>-deposit" for the declaration's own worker, the
-//     deadline the launcher registered for that session, and a
+//     Refused by field, since 2026-12-21: the miss stamp carries
+//     the task or session it charges, and a deposit-missed proof
+//     must charge this declaration. The name is only how the
+//     citation finds the stamp, and a
 //     work-missed proof must be the miss of this very task.
 //   - "Superseded" becomes the polite word for unfinished, citing
 //     a successor that never deposited, another front's work, or
@@ -206,6 +207,54 @@ interface Discharge {
   reason: string;
 }
 
+// ---- Closures and gates region (2026-12-21, front B) ----
+// This region is the closures front's own ground in a file the
+// steps front also amends: the deadline-name fix below, and the
+// spread that keeps every apply from dropping slice fields it
+// does not know about. The transitions themselves live in
+// examples/closures.ts, which builds on workTransitions here.
+//
+// Who a missed deadline charges, read from the field the miss
+// carries, never from its name. A stamp with a task charges that
+// task; a stamp with a session charges that worker's work. A
+// stamp from before the field existed charges nobody the public
+// code can name, so whoever embeds Acta may inject a resolver
+// that knows its own old names. The limit is stated in SPEC.md:
+// without a field and without a resolver, an old miss closes
+// nothing, because guessing identity from a name shape is the
+// defect being retired.
+export type LegacyDeadlineResolver = (
+  deadline: string,
+  declaration: { task?: string; worker?: string },
+) => boolean;
+
+let legacyDeadlineResolver: LegacyDeadlineResolver | undefined;
+
+export function setLegacyDeadlineResolver(resolver?: LegacyDeadlineResolver): void {
+  legacyDeadlineResolver = resolver;
+}
+
+export interface MissStampLike {
+  deadline: string;
+  seq: number;
+  at: string;
+  task?: string;
+  session?: string;
+}
+
+export function missCharges(
+  stamp: MissStampLike,
+  declaration: { task?: string; worker?: string },
+  resolver: LegacyDeadlineResolver | undefined = legacyDeadlineResolver,
+): boolean {
+  if (stamp.task || stamp.session) {
+    if (stamp.task && stamp.task !== declaration.task) return false;
+    if (stamp.session && stamp.session !== declaration.worker) return false;
+    return true;
+  }
+  return resolver ? resolver(stamp.deadline, declaration) : false;
+}
+
 function workDischargedGuard(
   slice: unknown,
   payload: unknown,
@@ -221,16 +270,21 @@ function workDischargedGuard(
   // The death, attested by the watcher before this act, never by
   // the seat asking for the discharge.
   if (p.death.kind === "deposit-missed") {
-    const expected = `${found.worker}-deposit`;
-    if (p.death.ref !== expected) {
-      return `task "${p.task}" cites the missed deadline "${p.death.ref}", which is not its own ("${expected}"); another session's death proves nothing about this task`;
-    }
     const missed = context?.state?.["missed"] as
-      | { missed?: string[]; stamped?: { deadline: string; seq: number }[] }
+      | { missed?: string[]; stamped?: MissStampLike[] }
       | undefined;
-    const deaths = (missed?.stamped ?? []).filter((m) => m.deadline === p.death.ref);
-    if (deaths.length === 0) {
+    const named = (missed?.stamped ?? []).filter((m) => m.deadline === p.death.ref);
+    if (named.length === 0) {
       return `task "${p.task}" cites the missed deadline "${p.death.ref}", and the missed slice carries no stamped record of it; the watcher attests a death before the coordinator may discharge it`;
+    }
+    // The field decides whose death this is, not the name. A
+    // deadline called anything at all closes the task its stamp
+    // charges, and a deadline wearing this worker's name closes
+    // nothing if its stamp charges somebody else.
+    const deaths = named.filter((m) => missCharges(m, found));
+    if (deaths.length === 0) {
+      const charged = named.map((m) => m.task ?? m.session ?? "nobody the stamp names").join(", ");
+      return `task "${p.task}" cites the missed deadline "${p.death.ref}", which is not its own (the stamp charges ${charged}); another session's death proves nothing about this task`;
     }
     // A name is not a death. The store frees a resolved deadline's
     // name on purpose, so the same worker can die, come back under
@@ -291,6 +345,7 @@ export const workTransitions = {
     apply: (slice: unknown, payload: unknown, meta?: { seq: number; at: string }) => {
       const p = payload as { task: string; worker: string; class: string; front: string; detail?: string; dueAt?: string };
       return {
+        ...(slice as Work),
         records: [
           ...(slice as Work).records,
           {
@@ -321,6 +376,7 @@ export const workTransitions = {
     apply: (slice: unknown, payload: unknown) => {
       const { task, artifact, detail } = payload as { task: string; artifact: string; detail?: string };
       return {
+        ...(slice as Work),
         records: (slice as Work).records.map((r) =>
           r.task === task && r.status === "declared"
             ? { ...r, status: "deposited", artifact, ...(detail ? { detail } : {}) }
@@ -347,6 +403,7 @@ export const workTransitions = {
       const p = payload as { task: string; dueAt: string; declaredSeq: number; detail?: string };
       const d = findDeclaration(slice, p.task)!;
       return {
+        ...(slice as Work),
         records: [
           ...(slice as Work).records,
           {
@@ -376,6 +433,7 @@ export const workTransitions = {
     apply: (slice: unknown, payload: unknown) => {
       const p = payload as { evidence: string; ref: string; front: string; at: string; detail?: string };
       return {
+        ...(slice as Work),
         records: [
           ...(slice as Work).records,
           {
@@ -399,6 +457,7 @@ export const workTransitions = {
     apply: (slice: unknown, payload: unknown, meta?: { seq: number; at: string }) => {
       const p = payload as Discharge;
       return {
+        ...(slice as Work),
         records: (slice as Work).records.map((r) =>
           r.task === p.task && r.status === "declared"
             ? {
@@ -439,7 +498,11 @@ export const watchConfig = defineActa({
         type: "object",
         required: ["deadline"],
         additionalProperties: false,
-        properties: { deadline: { type: "string", minLength: 1 } },
+        properties: {
+          deadline: { type: "string", minLength: 1 },
+          task: { type: "string", minLength: 1 },
+          session: { type: "string", minLength: 1 },
+        },
       },
       apply: missedApply,
     },

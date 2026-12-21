@@ -33,7 +33,7 @@ function house() {
   const deposit = (task: string, artifact = "pr:27") =>
     write("coordinator", "workDeposited", { task, artifact });
   const died = (worker: string) =>
-    write("watcher", "depositMissed", { deadline: `${worker}-deposit` });
+    write("watcher", "depositMissed", { deadline: `${worker}-deposit`, session: worker });
   const work = () => (acta.read("work").value as { records: Rec[] }).records;
   const record = (task: string) => work().find((r) => r.task === task && r.status !== "missed");
   return { acta, write, refuse, declare, deposit, died, work, record };
@@ -299,7 +299,7 @@ test("the reading surfaces say dead work is dead, never open and never done", as
     assert.ok(r.ok, JSON.stringify(r));
   };
   await write("launcher", "workDeclared", { task: "build", worker: "s1", class: "agent", front: "f" });
-  await write("watcher", "depositMissed", { deadline: "s1-deposit" });
+  await write("watcher", "depositMissed", { deadline: "s1-deposit", session: "s1" });
   await write("coordinator", "workDischarged", {
     task: "build",
     outcome: "abandoned",

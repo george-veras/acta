@@ -15,6 +15,20 @@
 // frees a resolved deadline's name, and a reused name would let an
 // old death close new work. Old records gain their stamp on replay,
 // from the record itself.
+//
+// Since 2026-12-21 the stamp also carries who the miss charges,
+// in fields: task and session, whichever the expiry knew. A
+// deadline's name is not an identity. The operation that grew
+// this slice names deposit deadlines with cycles and extension
+// letters, while the public discharge guard demanded exactly
+// "<worker>-deposit", so the honest exit existed in the schema
+// and was unreachable for the very cases it was built for. The
+// miss now says who it charges, the guards read the field, and
+// the name goes back to being a name. Records written before the
+// field replay without it, and a guard that meets one may ask an
+// injected resolver from whoever embeds Acta; that fallback is
+// the embedder's knowledge of its own old names, never a naming
+// shape copied into the public code.
 
 export const MissedState = {
   type: "object",
@@ -32,6 +46,8 @@ export const MissedState = {
           deadline: { type: "string" },
           seq: { type: "number" },
           at: { type: "string" },
+          task: { type: "string" },
+          session: { type: "string" },
         },
       },
     },
@@ -40,7 +56,15 @@ export const MissedState = {
 
 export interface Missed {
   missed: string[];
-  stamped?: { deadline: string; seq: number; at: string }[];
+  stamped?: MissStamp[];
+}
+
+export interface MissStamp {
+  deadline: string;
+  seq: number;
+  at: string;
+  task?: string;
+  session?: string;
 }
 
 export function missedApply(
@@ -49,13 +73,15 @@ export function missedApply(
   meta?: { seq: number; at: string },
 ): Missed {
   const missed = slice as Missed;
-  const { deadline } = payload as { deadline: string };
+  const { deadline, task, session } = payload as { deadline: string; task?: string; session?: string };
   return {
     ...missed,
     missed: [...missed.missed, deadline],
     stamped: [
       ...(missed.stamped ?? []),
-      ...(meta ? [{ deadline, seq: meta.seq, at: meta.at }] : []),
+      ...(meta
+        ? [{ deadline, seq: meta.seq, at: meta.at, ...(task ? { task } : {}), ...(session ? { session } : {}) }]
+        : []),
     ],
   };
 }

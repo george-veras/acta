@@ -78,7 +78,7 @@ test("an unknown kind and a missing or empty unlock are refused by the guard", a
   assert.equal(kind.ok, false);
   assert.match(
     reasonOf(kind),
-    /guard refused: unknown wait kind "gargalo-alguem" \(kinds: portao-externo, gargalo-george, gargalo-deco, ambiente\)/,
+    /guard refused: unknown wait kind "gargalo-alguem" \(kinds: portao-externo, gargalo-george, gargalo-deco, ambiente, estacionada-por-decisao-do-george\)/,
   );
   const { unlock: _unlock, ...noUnlock } = GATE;
   const missing = await declare(acta, noUnlock);
