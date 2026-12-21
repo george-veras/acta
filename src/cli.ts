@@ -100,7 +100,15 @@ import {
   exploreSurfaceStamp,
 } from "./explore.ts";
 import { renderAgoraHtml } from "./agora-page.ts";
-import { decisionsArchivePathOf, readDecisionsArchive, renderDecisionsHtml } from "./decisions-page.ts";
+import {
+  DECISIONS_HISTORY_DATA_PATH,
+  DECISIONS_HISTORY_PATH,
+  decisionsArchivePathOf,
+  decisionsHistoryData,
+  readDecisionsArchive,
+  renderDecisionsHistoryHtml,
+  renderDecisionsHtml,
+} from "./decisions-page.ts";
 import { caminhosPage } from "./caminhos-page.ts";
 import { epicosPage } from "./epicos-page.ts";
 import { fileVersion, serveLog, type LogRenderer, type WriteRoute } from "./serve.ts";
@@ -253,12 +261,37 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
           const records = new Log(logPath).readAll();
           const archive = readDecisionsArchive(decisionsArchivePathOf(logPath));
           // Two inputs, both in the version: the live log and the
-          // frozen archive beside it. The history is most of the
-          // page's weight and it changes with neither heartbeat,
-          // so a conditional poll over these two files is what
-          // keeps it off the owner's phone until something moves.
+          // frozen archive beside it. The page carries the queue
+          // and the history's name, never the history, so a poll
+          // over a moved log brings the small page again and a
+          // poll over a still one costs a stat and a 304.
           return {
             html: renderDecisionsHtml(logPath, records, { answerPath, archive }),
+            entries: records.length,
+            version: fileVersion(logPath, decisionsArchivePathOf(logPath)),
+          };
+        },
+        // The history, at its own addresses, fetched only by a
+        // reader who asked for it: the data the decisions page
+        // loads when its section opens, and the standalone page
+        // that needs no scripting. Same two inputs in the
+        // version, so both revalidate cheaply and neither can
+        // answer from behind a decision.
+        [DECISIONS_HISTORY_DATA_PATH]: (logPath) => {
+          const records = new Log(logPath).readAll();
+          const archive = readDecisionsArchive(decisionsArchivePathOf(logPath));
+          return {
+            body: JSON.stringify(decisionsHistoryData(records, archive)) + "\n",
+            contentType: "application/json; charset=utf-8",
+            entries: records.length,
+            version: fileVersion(logPath, decisionsArchivePathOf(logPath)),
+          };
+        },
+        [DECISIONS_HISTORY_PATH]: (logPath) => {
+          const records = new Log(logPath).readAll();
+          const archive = readDecisionsArchive(decisionsArchivePathOf(logPath));
+          return {
+            html: renderDecisionsHistoryHtml(logPath, records, { archive }),
             entries: records.length,
             version: fileVersion(logPath, decisionsArchivePathOf(logPath)),
           };
@@ -278,7 +311,7 @@ if (command === "explore" && process.argv[3] && !process.argv[3].startsWith("--"
         ...Object.fromEntries(
           Object.entries(hostPages).filter(
             ([route]) =>
-              !["/", "/agora", "/decisions", "/caminhos", "/epicos", "/state.json", "/events", ANSWER_PATH].includes(route),
+              !["/", "/agora", "/decisions", DECISIONS_HISTORY_PATH, DECISIONS_HISTORY_DATA_PATH, "/caminhos", "/epicos", "/state.json", "/events", ANSWER_PATH].includes(route),
           ),
         ),
       },

@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type IncomingHttpHeaders, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, statSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { HEARTBEAT_MS } from "./live-clock.ts";
@@ -30,7 +30,16 @@ import { HEARTBEAT_MS } from "./live-clock.ts";
 // has one home, here on the server; every client of the
 // contract (a page, a dashboard, a tool) renders the same
 // state and folds nothing itself. Without a state folder the
-// two routes are 404, like any other path.
+// two routes are 404, like any other path. The stream also has
+// a signal shape, GET /events?shape=signal, for a client that
+// only needs to know the log moved: the entry count and the
+// serving instant on connect and on every change, none of the
+// log itself, and no fold paid for it. The full envelope rides
+// text/event-stream uncompressed, so a small page waking on it
+// was pulling the whole history on every checkpoint; the
+// signal lets that page answer a moved count with its own
+// conditional refetch instead. The signal needs only the log,
+// so it stands even without a state folder.
 //
 // The heartbeat: while any client holds the events stream, the
 // server sends every client a ping on a fixed cadence
@@ -79,13 +88,37 @@ import { HEARTBEAT_MS } from "./live-clock.ts";
 // boot, so a restart, which is how new page code arrives, makes
 // every held tag stale and the next poll fetches in full.
 //
+// The queue behind one thread: a synchronous fold holds the whole
+// process while it runs, so folding again for every request, every
+// ping and every change push makes readers wait behind each other,
+// and under load a reader can wait past its own deadline for a
+// first byte. Three cuts keep the live property and drop the
+// repeated work. The state fold is held by the log's version, so
+// /state.json, the events stream and a change push over an unmoved
+// log reuse the fold already paid for, while the serving instant
+// stays fresh on every answer. A conditional request is answered
+// before any fold: /state.json versions the log alone, and a page
+// remembers the version its last render named, so a held tag over
+// inputs still current is a 304 that cost a stat, not a render.
+// An unconditional page request still renders fresh, because the
+// ages on it belong to the clock. And the ping counts the log's
+// lines instead of folding a state it would throw away.
+//
 // A log missing at request time is a 500 with a plain message,
 // never a crash: the server stays up, and the next request
 // after the log returns answers normally. Any other path is
 // a 404.
 
 export interface RenderedPage {
-  html: string;
+  // A page, or a data body with its own content type. Exactly
+  // one of the two: html gets the served line and the tag meta,
+  // a data body travels as the renderer wrote it, because a
+  // JSON reader should never have to pick its document out of
+  // markup the serve stapled around it. Both earn the same
+  // ETag, conditional answer and gzip.
+  html?: string;
+  body?: string;
+  contentType?: string;
   entries: number;
   // The identity of the inputs this render folded, for the ETag.
   // Absent, the serve versions the page by the log alone.
@@ -97,7 +130,54 @@ export interface RenderedPage {
 // append-only and the complements beside it are rewritten whole,
 // so the pair moves exactly when a reader's copy goes stale.
 export function fileVersion(...paths: string[]): string {
-  return paths
+  return JSON.stringify(
+    paths.map((path) => {
+      try {
+        const stat = statSync(path);
+        return [path, stat.size, stat.mtimeMs];
+      } catch {
+        return [path, null, null];
+      }
+    }),
+  );
+}
+
+// Whether a version fileVersion named still describes the files
+// it named. The version carries its paths, so the serve can ask
+// this about a page whose inputs it does not know, which is what
+// lets a conditional poll skip the render entirely. A version in
+// any other shape (a renderer's own string) is not revalidatable
+// here, and the page simply renders, as it always did.
+function versionStillCurrent(version: string): boolean {
+  let named: unknown = null;
+  try {
+    named = JSON.parse(version);
+  } catch {
+    // not the JSON shape; the plain shape below may still fit
+  }
+  if (Array.isArray(named)) {
+    if (named.length === 0) return false;
+    const paths: string[] = [];
+    for (const entry of named) {
+      if (!Array.isArray(entry) || entry.length !== 3 || typeof entry[0] !== "string") return false;
+      paths.push(entry[0]);
+    }
+    return fileVersion(...paths) === version;
+  }
+  // The plain shape fileVersion produced before it carried its
+  // paths in JSON, path:size:mtimeMs joined by bars, with absent
+  // named as absent. Host pages copied that helper while it read
+  // this way, and their polls deserve the same cheap 304, so the
+  // serve still revalidates it. The path is everything before the
+  // last two fields, which keeps a colon in a path harmless.
+  const parts = version.split("|");
+  const paths: string[] = [];
+  for (const part of parts) {
+    const match = /^(.+):(?:\d+:[\d.]+|absent)$/.exec(part);
+    if (!match) return false;
+    paths.push(match[1]);
+  }
+  const current = paths
     .map((path) => {
       try {
         const stat = statSync(path);
@@ -107,6 +187,7 @@ export function fileVersion(...paths: string[]): string {
       }
     })
     .join("|");
+  return current === version;
 }
 
 // This process's boot, in every ETag: new code arrives by
@@ -282,49 +363,103 @@ export function serveLog(
   options?: ServeOptions,
 ): Server {
   const heartbeatMs = options?.heartbeatMs ?? HEARTBEAT_MS;
-  const foldEnvelope = (): { entries: number; body: string } => {
+
+  // The state fold, held by the log's version. The serialized
+  // state and extras are what the fold paid for, so those are what
+  // the cache keeps; the envelope is composed around them per
+  // answer, which keeps servedAt honest without re-serializing
+  // megabytes to change one instant. A fold the log moved under
+  // is served and not held, because its version would name inputs
+  // it may not have read whole. The extras are held with the fold
+  // and keyed by the log alone, so an extra must be a function of
+  // the log; one reading a file beside it would serve that file
+  // as it stood at the last fold.
+  interface HeldFold { version: string; entries: number; stateJson: string; extraJson: string }
+  let heldFold: HeldFold | null = null;
+  const envelopeOf = (fold: HeldFold): { entries: number; body: string; version: string } => ({
+    entries: fold.entries,
+    version: fold.version,
+    body:
+      `{"logPath":${JSON.stringify(logPath)},"entries":${fold.entries},` +
+      `"servedAt":${JSON.stringify(new Date().toISOString())},` +
+      `"state":${fold.stateJson}${fold.extraJson}}`,
+  });
+  const foldEnvelope = (): { entries: number; body: string; version: string } => {
+    const version = fileVersion(logPath);
+    if (heldFold && heldFold.version === version) return envelopeOf(heldFold);
     const folded = foldState!(logPath);
-    return {
+    const extra = eventsExtra ? eventsExtra(logPath) : {};
+    const fresh: HeldFold = {
+      version,
       entries: folded.entries,
-      body: JSON.stringify({
-        logPath,
-        entries: folded.entries,
-        servedAt: new Date().toISOString(),
-        state: folded.state,
-        ...(eventsExtra ? eventsExtra(logPath) : {}),
-      }),
+      stateJson: JSON.stringify(folded.state) ?? "null",
+      extraJson: Object.entries(extra)
+          .map(([key, value]) => [key, JSON.stringify(value)] as const)
+        .filter(([, json]) => json !== undefined)
+          .map(([key, json]) => `,${JSON.stringify(key)}:${json}`)
+          .join(""),
     };
+    if (fileVersion(logPath) === version) heldFold = fresh;
+    return envelopeOf(fresh);
   };
 
-  const eventClients = new Set<ServerResponse>();
+  // The tag each page's last render earned, with the version it
+  // named, so a conditional poll can be answered from a stat of
+  // those inputs. Only the tag is held, never the page: an
+  // unconditional request renders fresh, clock and all.
+  const heldPageTags = new Map<string, { version: string; etag: string }>();
+
+  const eventClients = new Map<ServerResponse, "full" | "signal">();
   const lastSentEntries = new Map<ServerResponse, number>();
   let watcher: FSWatcher | null = null;
   let debounce: NodeJS.Timeout | null = null;
   let heartbeat: NodeJS.Timeout | null = null;
 
-  const pushToClients = (): void => {
-    let folded: { entries: number; body: string };
+  // A count, not a state. The held fold answers when the log has
+  // not moved; otherwise the log is one entry per line, so
+  // counting lines is the whole job, and a fold here would be
+  // state computed to be thrown away.
+  const countEntries = (): number | null => {
     try {
-      folded = foldEnvelope();
+      if (heldFold && heldFold.version === fileVersion(logPath)) return heldFold.entries;
+      const text = readFileSync(logPath, "utf8").trim();
+      return text === "" ? 0 : text.split("\n").length;
     } catch {
-      return;
+      return null;
     }
-    for (const client of eventClients) {
-      if (lastSentEntries.get(client) === folded.entries) continue;
-      lastSentEntries.set(client, folded.entries);
-      client.write(`data: ${folded.body}\n\n`);
+  };
+
+  const signalBody = (entries: number): string =>
+    JSON.stringify({ signal: true, servedAt: new Date().toISOString(), entries });
+
+  const pushToClients = (): void => {
+    // The fold is paid for only when somebody is listening for
+    // it. Signal clients wake on the count alone, so a serve
+    // whose open pages all read the signal folds nothing here.
+    let folded: { entries: number; body: string; version: string } | null = null;
+    if ([...eventClients.values()].includes("full")) {
+      try {
+        folded = foldEnvelope();
+      } catch {
+        return;
+      }
+    }
+    const entries = folded ? folded.entries : countEntries();
+    if (entries === null) return;
+    for (const [client, shape] of eventClients) {
+      if (lastSentEntries.get(client) === entries) continue;
+      lastSentEntries.set(client, entries);
+      client.write(`data: ${shape === "signal" || !folded ? signalBody(entries) : folded.body}\n\n`);
     }
   };
 
   const pingClients = (): void => {
-    let entries: number | null = null;
-    try {
-      entries = foldState!(logPath).entries;
-    } catch {
-      entries = null;
-    }
-    const body = JSON.stringify({ ping: true, servedAt: new Date().toISOString(), entries });
-    for (const client of eventClients) client.write(`event: ping\ndata: ${body}\n\n`);
+    const body = JSON.stringify({
+      ping: true,
+      servedAt: new Date().toISOString(),
+      entries: countEntries(),
+    });
+    for (const client of eventClients.keys()) client.write(`event: ping\ndata: ${body}\n\n`);
   };
 
   const ensureHeartbeat = (): void => {
@@ -411,8 +546,20 @@ export function serveLog(
       });
       return;
     }
-    if (request.url === "/state.json" || request.url === "/events") {
-      if (!foldState) {
+    const asked = new URL(request.url ?? "/", "http://127.0.0.1");
+    const signalStream =
+      asked.pathname === "/events" && asked.searchParams.get("shape") === "signal";
+    if (asked.pathname === "/events" && asked.searchParams.has("shape") && !signalStream) {
+      refuse(
+        response,
+        400,
+        "unknown-shape",
+        `the events stream speaks the full envelope or shape=signal, not shape=${asked.searchParams.get("shape")}`,
+      );
+      return;
+    }
+    if (request.url === "/state.json" || request.url === "/events" || signalStream) {
+      if (!foldState && !signalStream) {
         plain(response, 404, "not found\n");
         return;
       }
@@ -420,7 +567,38 @@ export function serveLog(
         plain(response, 500, `acta serve: no log at ${logPath}\n`);
         return;
       }
-      let folded: { entries: number; body: string };
+      if (signalStream) {
+        const entries = countEntries();
+        if (entries === null) {
+          plain(response, 500, `acta serve: the log at ${logPath} cannot be counted\n`);
+          return;
+        }
+        response.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+        });
+        response.write(`data: ${signalBody(entries)}\n\n`);
+        eventClients.set(response, "signal");
+        lastSentEntries.set(response, entries);
+        ensureWatcher();
+        ensureHeartbeat();
+        request.on("close", () => dropClient(response));
+        return;
+      }
+      if (request.url === "/state.json") {
+        // The tag names the log alone, which is known before any
+        // fold, so a reader holding it over an unmoved log gets
+        // its 304 for the price of a stat. The count rides in the
+        // log's size already, and the serving instant is the
+        // clock, which the weak tag never claimed.
+        const etag = etagOf("state", fileVersion(logPath));
+        if (holdsTag(request, etag)) {
+          notModified(response, etag);
+          return;
+        }
+      }
+      let folded: { entries: number; body: string; version: string };
       try {
         folded = foldEnvelope();
       } catch (caught) {
@@ -429,16 +607,7 @@ export function serveLog(
         return;
       }
       if (request.url === "/state.json") {
-        // The envelope carries the serving instant, so the tag
-        // names the log and the count, never the body: a reader
-        // holding it asks whether the fold moved, and 304 is the
-        // whole answer when it did not.
-        const etag = etagOf("state", `${fileVersion(logPath)}|${folded.entries}`);
-        if (holdsTag(request, etag)) {
-          notModified(response, etag);
-          return;
-        }
-        send(request, response, "application/json; charset=utf-8", folded.body + "\n", etag);
+        send(request, response, "application/json; charset=utf-8", folded.body + "\n", etagOf("state", folded.version));
         return;
       }
       response.writeHead(200, {
@@ -447,7 +616,7 @@ export function serveLog(
         connection: "keep-alive",
       });
       response.write(`data: ${folded.body}\n\n`);
-      eventClients.add(response);
+      eventClients.set(response, "full");
       lastSentEntries.set(response, folded.entries);
       ensureWatcher();
       ensureHeartbeat();
@@ -464,6 +633,21 @@ export function serveLog(
       plain(response, 500, `acta serve: no log at ${logPath}\n`);
       return;
     }
+    // A conditional poll first: when the inputs the last render
+    // named still stand as it named them, the held tag is the
+    // whole answer and no render happens at all.
+    const heldTag = heldPageTags.get(request.url ?? "/");
+    if (heldTag && holdsTag(request, heldTag.etag) && versionStillCurrent(heldTag.version)) {
+      notModified(response, heldTag.etag);
+      return;
+    }
+    // The log's version before the render, so a write landing
+    // during it can be seen for what it is. A renderer reads
+    // first and names its version after, which means a write in
+    // that window earns a fresh version for a body that does not
+    // carry it, and holding that tag would answer 304 over the
+    // new entry until the log moved again.
+    const logBefore = fileVersion(logPath);
     let page: RenderedPage;
     try {
       page = pageRenderer(logPath);
@@ -472,12 +656,27 @@ export function serveLog(
       plain(response, 500, `acta serve: the fold failed: ${message}\n`);
       return;
     }
-    const etag = etagOf(
-      (request.url ?? "/").replace(/[^a-z0-9]+/gi, "-") || "root",
-      `${page.version ?? fileVersion(logPath)}|${page.entries}`,
-    );
+    const version = page.version ?? logBefore;
+    // The count stays in the tag: it costs nothing, because the
+    // held tag already carries the render that earned it, and it
+    // is what keeps a body that missed a write from matching the
+    // tag of the body that carries it.
+    const etag = etagOf((request.url ?? "/").replace(/[^a-z0-9]+/gi, "-") || "root", `${version}|${page.entries}`);
+    if (versionStillCurrent(version) && fileVersion(logPath) === logBefore) {
+      heldPageTags.set(request.url ?? "/", { version, etag });
+    } else {
+      heldPageTags.delete(request.url ?? "/");
+    }
     if (holdsTag(request, etag)) {
       notModified(response, etag);
+      return;
+    }
+    if (page.body !== undefined) {
+      send(request, response, page.contentType ?? "application/json; charset=utf-8", page.body, etag);
+      return;
+    }
+    if (page.html === undefined) {
+      plain(response, 500, "acta serve: the renderer returned neither a page nor a data body\n");
       return;
     }
     const servedLine =
