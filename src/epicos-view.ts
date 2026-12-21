@@ -74,6 +74,41 @@ export interface EpicosRefusal {
   reason: string;
 }
 
+// Recent landings, as the host composed them in pousos.json beside
+// the board file. This view knows the shape and nothing about the
+// program behind it: which repositories exist, how a landing joins
+// an epic, and what a landing is not are the producer's words,
+// carried in janela, nota and each item's notas. A missing or
+// refused file renders its named absence above the rows, because a
+// board that quietly drops the landings is how the owner ended up
+// unable to see a day of twenty of them.
+export interface PousoItem {
+  hora: string;
+  horaFonte: string;
+  nome: string;
+  frente: string | null;
+  epico: string | null;
+  repo: string | null;
+  pr: string | null;
+  link: string | null;
+  notas: string[];
+  tipo: string;
+}
+export interface PousoDia { rotulo: string; aberto: boolean; quantos: number; itens: PousoItem[] }
+export interface Pousos {
+  status: "ok" | "missing" | "refused";
+  reason: string | null;
+  titulo: string | null;
+  janela: string | null;
+  nota: string | null;
+  composedAt: string | null;
+  compostoLocal: string | null;
+  espelhoEm: string | null;
+  espelhoLocal: string | null;
+  descartados: number;
+  dias: PousoDia[];
+}
+
 export interface EpicosBoard {
   status: "ok" | "missing" | "refused";
   reason: string | null;
@@ -81,6 +116,7 @@ export interface EpicosBoard {
   verdict: string | null;
   derivedTotals: boolean;
   rows: EpicoRow[];
+  pousos: Pousos;
 }
 
 type Bag = Record<string, unknown>;
@@ -202,13 +238,56 @@ function epRow(raw: unknown, index: number): RowResult {
   };
 }
 
+
+function epPousos(raw: unknown): Pousos {
+  const vazio = (status: Pousos["status"], reason: string | null): Pousos =>
+    ({ status, reason, titulo: null, janela: null, nota: null, composedAt: null, compostoLocal: null, espelhoEm: null, espelhoLocal: null, descartados: 0, dias: [] });
+  const bag = epBag(raw);
+  if (!bag) return vazio("missing", null);
+  if (bag.status === "missing") return vazio("missing", null);
+  if (bag.status !== "ok") return vazio("refused", epText(bag.reason) ?? "the landings file is refused");
+  const dias: PousoDia[] = [];
+  let descartados = 0;
+  for (const bruto of Array.isArray(bag.dias) ? bag.dias : []) {
+    const dia = epBag(bruto);
+    if (!dia || epText(dia.rotulo) === null) { descartados++; continue; }
+    const itens: PousoItem[] = [];
+    for (const brutoItem of Array.isArray(dia.itens) ? dia.itens : []) {
+      const item = epBag(brutoItem);
+      if (!item || epText(item.nome) === null) { descartados++; continue; }
+      const link = epText(item.link);
+      itens.push({
+        hora: epText(item.hora) ?? "--:--",
+        horaFonte: epText(item.horaFonte) ?? "landed",
+        nome: item.nome as string,
+        frente: epText(item.frente),
+        epico: epText(item.epico),
+        repo: epText(item.repo),
+        pr: epText(item.pr),
+        // Only an https link becomes an anchor; anything else in a
+        // records file stays text the page never follows.
+        link: link !== null && link.startsWith("https://") ? link : null,
+        notas: (Array.isArray(item.notas) ? item.notas : []).filter((n) => epText(n) !== null) as string[],
+        tipo: epText(item.tipo) ?? "pr",
+      });
+    }
+    dias.push({ rotulo: dia.rotulo as string, aberto: dia.aberto === true, quantos: itens.length, itens });
+  }
+  return {
+    status: "ok", reason: null, titulo: epText(bag.titulo), janela: epText(bag.janela),
+    nota: epText(bag.nota), composedAt: epText(bag.composedAt),
+    compostoLocal: epText(bag.compostoLocal), espelhoEm: epText(bag.espelhoEm),
+    espelhoLocal: epText(bag.espelhoLocal), descartados, dias,
+  };
+}
+
 function epBoardOf(
   status: EpicosBoard["status"],
   reason: string | null,
   refusal: EpicosRefusal | null,
   verdict: string | null,
 ): EpicosBoard {
-  return { status, reason, refusal, verdict, derivedTotals: false, rows: [] };
+  return { status, reason, refusal, verdict, derivedTotals: false, rows: [], pousos: epPousos(null) };
 }
 
 // The board from the source the page embeds: { recordsPath, status,
@@ -246,6 +325,7 @@ export function epicosBoard(source: unknown): EpicosBoard {
     verdict,
     derivedTotals: rows.some((row) => !row.totalCarried && row.total !== null),
     rows,
+    pousos: epPousos(data.pousos),
   };
 }
 
@@ -272,6 +352,26 @@ export const EPICOS_CSS = `
   .ep-empty, .ep-refused { padding: 0.6rem 0.9rem; border: 1px solid #d8d8d2; }
   .ep-refused { background: #fbe9e7; border-color: #e0a59a; }
   .ep-composed { font-weight: 600; }
+  .ep-faixa { border: 2px solid #1a1a1a; padding: 0.6rem 0.9rem; margin-bottom: 0.8rem; background: #fff; }
+  .ep-faixa h2 { font-size: 1.05rem; margin: 0.1rem 0 0.3rem; }
+  .ep-faixa h3 { font-size: 0.88rem; margin: 0.7rem 0 0.25rem; }
+  .ep-faixa ul, .ep-faixa ol { margin: 0.15rem 0 0.3rem; padding-left: 1.2rem; font-size: 0.84rem; }
+  .ep-faixa li { margin-bottom: 0.3rem; }
+  .ep-faixa-fonte { color: #666; font-size: 0.74rem; }
+  .ep-faixa-portao, .ep-faixa-funil { font-size: 0.84rem; }
+  .ep-pousos { border: 1px solid #d8d8d2; padding: 0.6rem 0.9rem; margin-bottom: 0.8rem; background: #fff; }
+  .ep-pousos h2 { font-size: 1rem; margin: 0.1rem 0 0.3rem; }
+  .ep-pousos h3 { font-size: 0.88rem; margin: 0.7rem 0 0.25rem; }
+  .ep-janela { font-size: 0.85rem; margin: 0.2rem 0; }
+  .ep-pousos-nota { color: #555; font-size: 0.8rem; margin: 0.2rem 0 0.4rem; }
+  .ep-pousos ul { margin: 0.15rem 0 0.3rem; padding-left: 1.1rem; font-size: 0.84rem; }
+  .ep-pousos li { margin-bottom: 0.22rem; }
+  .ep-hora { color: #555; }
+  .ep-epico-chip { border: 1px solid #d0d0c6; background: #f6f6f0; padding: 0 0.3rem; font-size: 0.76rem; }
+  .ep-sem-epico { color: #8a6d1f; font-size: 0.78rem; }
+  .ep-pouso-nota { color: #666; font-size: 0.78rem; }
+  .ep-pousos details { margin: 0.4rem 0; }
+  .ep-pousos summary { font-size: 0.88rem; font-weight: 600; cursor: pointer; }
 `;
 
 // The mirror of the typed core above, then the renderer. Keep the
@@ -389,8 +489,48 @@ function epRow(raw, index) {
     refusal: null,
   };
 }
+
+function epPousos(raw) {
+  const vazio = (status, reason) =>
+    ({ status, reason, titulo: null, janela: null, nota: null, composedAt: null, compostoLocal: null, espelhoEm: null, espelhoLocal: null, descartados: 0, dias: [] });
+  const bag = epBag(raw);
+  if (!bag) return vazio("missing", null);
+  if (bag.status === "missing") return vazio("missing", null);
+  if (bag.status !== "ok") return vazio("refused", epText(bag.reason) ?? "the landings file is refused");
+  const dias = [];
+  let descartados = 0;
+  for (const bruto of Array.isArray(bag.dias) ? bag.dias : []) {
+    const dia = epBag(bruto);
+    if (!dia || epText(dia.rotulo) === null) { descartados++; continue; }
+    const itens = [];
+    for (const brutoItem of Array.isArray(dia.itens) ? dia.itens : []) {
+      const item = epBag(brutoItem);
+      if (!item || epText(item.nome) === null) { descartados++; continue; }
+      const link = epText(item.link);
+      itens.push({
+        hora: epText(item.hora) ?? "--:--",
+        horaFonte: epText(item.horaFonte) ?? "landed",
+        nome: item.nome,
+        frente: epText(item.frente),
+        epico: epText(item.epico),
+        repo: epText(item.repo),
+        pr: epText(item.pr),
+        link: link !== null && link.startsWith("https://") ? link : null,
+        notas: (Array.isArray(item.notas) ? item.notas : []).filter((n) => epText(n) !== null),
+        tipo: epText(item.tipo) ?? "pr",
+      });
+    }
+    dias.push({ rotulo: dia.rotulo, aberto: dia.aberto === true, quantos: itens.length, itens });
+  }
+  return {
+    status: "ok", reason: null, titulo: epText(bag.titulo), janela: epText(bag.janela),
+    nota: epText(bag.nota), composedAt: epText(bag.composedAt),
+    compostoLocal: epText(bag.compostoLocal), espelhoEm: epText(bag.espelhoEm),
+    espelhoLocal: epText(bag.espelhoLocal), descartados, dias,
+  };
+}
 function epBoardOf(status, reason, refusal, verdict) {
-  return { status, reason, refusal, verdict, derivedTotals: false, rows: [] };
+  return { status, reason, refusal, verdict, derivedTotals: false, rows: [], pousos: epPousos(null) };
 }
 function epicosBoard(source) {
   const data = epBag(source);
@@ -424,6 +564,7 @@ function epicosBoard(source) {
     verdict,
     derivedTotals: rows.some((row) => !row.totalCarried && row.total !== null),
     rows,
+    pousos: epPousos(data.pousos),
   };
 }
 function epEsc(text) {
@@ -459,22 +600,132 @@ function epicosSourceLineHtml(data) {
   return "source: " + path + ' · composedAt <strong class="ep-composed">' + epEsc(data.composedAt) + "</strong>"
     + " (the age of the data, not the serving instant) · composed records, not the log fold";
 }
+function epPousoHtml(item) {
+  const pr = item.pr !== null
+    ? (item.link !== null
+      ? '<a href="' + epEsc(item.link) + '">PR ' + epEsc(item.pr) + "</a>"
+      : "PR " + epEsc(item.pr))
+    : "sem PR";
+  const hora = item.horaFonte === "merge" ? item.hora : item.hora + " (hora da declaração, o registro não tem a do merge)";
+  let html = '<li data-pr="' + epEsc(item.pr ?? "") + '"><span class="ep-hora">' + epEsc(hora) + "</span> "
+    + pr + (item.repo !== null ? " · " + epEsc(item.repo) : "") + " · " + epEsc(item.nome) + " "
+    + (item.epico !== null
+      ? '<span class="ep-epico-chip">' + epEsc(item.epico) + "</span>"
+      : '<span class="ep-sem-epico">sem épico no registro</span>');
+  if (item.frente !== null && item.frente !== item.nome) {
+    html += ' <code class="ep-slug">' + epEsc(item.frente) + "</code>";
+  }
+  for (const nota of item.notas) html += '<div class="ep-pouso-nota">' + epEsc(nota) + "</div>";
+  return html + "</li>";
+}
+function epPousosHtml(pousos) {
+  if (pousos.status === "missing") {
+    return '<section class="ep-pousos" data-pousos="missing"><h2>Pousos recentes</h2>'
+      + "<p>Nenhum pousos.json ao lado do quadro: a página não sabe listar os pousos, "
+      + "e ausência de arquivo não é ausência de pouso.</p></section>";
+  }
+  if (pousos.status === "refused") {
+    return '<section class="ep-pousos" data-pousos="refused"><h2>Pousos recentes</h2>'
+      + '<p class="ep-refused">O arquivo de pousos não leu: ' + epEsc(pousos.reason) + "</p></section>";
+  }
+  let html = '<section class="ep-pousos" data-pousos="ok"><h2>' + epEsc(pousos.titulo ?? "Pousos recentes") + "</h2>";
+  if (pousos.janela !== null) html += '<p class="ep-janela">' + epEsc(pousos.janela) + "</p>";
+  if (pousos.nota !== null) html += '<p class="ep-pousos-nota">' + epEsc(pousos.nota) + "</p>";
+  // The age of the landings themselves, never the board's: a stopped
+  // producer under a fresh board read fresh in staging, which is the
+  // exact lie this line exists to stop.
+  const idadeMs = pousos.composedAt !== null ? Date.now() - Date.parse(pousos.composedAt) : null;
+  html += '<p class="ep-pousos-nota" data-idade="pousos">Pousos compostos em '
+    + epEsc(pousos.compostoLocal ?? pousos.composedAt ?? "hora não registrada")
+    + (idadeMs !== null && idadeMs > 2 * 3600_000
+      ? ", há mais de duas horas: a lista está velha e pouso novo pode não estar aqui"
+      : "")
+    + (pousos.espelhoLocal !== null
+      ? ", do espelho do log de " + epEsc(pousos.espelhoLocal)
+        + (pousos.espelhoEm !== null && Date.now() - Date.parse(pousos.espelhoEm) > 2 * 3600_000
+          ? ", e esse espelho parou há mais de duas horas, então pouso novo pode existir fora da lista"
+          : "")
+      : ", sem carimbo do espelho do log")
+    + (pousos.descartados ? ". " + pousos.descartados + " registros malformados foram descartados pela tela" : "")
+    + ".</p>";
+  for (const dia of pousos.dias) {
+    const deMesa = dia.itens.filter((i) => i.tipo !== "pr").length;
+    const dePr = dia.quantos - deMesa;
+    const cabeca = dia.rotulo + ": " + dePr + (dePr === 1 ? " pouso de PR" : " pousos de PR")
+      + (deMesa ? " e " + deMesa + (deMesa === 1 ? " frente de mesa" : " frentes de mesa") : "");
+    const lista = dia.itens.length
+      ? "<ul>" + dia.itens.map(epPousoHtml).join("") + "</ul>"
+      : '<p class="ep-pouso-nota">Nenhum pouso neste dia.</p>';
+    html += dia.aberto
+      ? "<h3>" + epEsc(cabeca) + "</h3>" + lista
+      : "<details><summary>" + epEsc(cabeca) + "</summary>" + lista + "</details>";
+  }
+  return html + "</section>";
+}
+
+function epMetricaHtml(m) {
+  if (!m || typeof m !== "object") return "";
+  const valor = m.verificado && m.valor !== null && m.valor !== undefined
+    ? '<strong>' + epEsc(String(m.valor)) + '</strong> ' + epEsc(m.unidade ?? "")
+    : '<strong>não verificado</strong>';
+  return '<li><span class="ep-faixa-rot">' + epEsc(m.rotulo ?? "") + ':</span> ' + valor
+    + (m.nota ? '<div class="ep-pouso-nota">' + epEsc(m.nota) + '</div>' : "")
+    + '<div class="ep-faixa-fonte">fonte: ' + epEsc(m.fonte ?? "não nomeada")
+    + (m.lidoEm ? ", lida em " + epEsc(m.lidoEm) : ", sem instante de leitura") + '</div></li>';
+}
+function epProgressoHtml(p) {
+  if (!p || p.status === "missing") {
+    return '<section class="ep-faixa" data-progresso="missing"><h2>O Mandato está andando?</h2>'
+      + "<p>Nenhum progresso.json ao lado do quadro: a página não sabe dizer o que está em produção, "
+      + "quanto falta pro primeiro cliente nem o delta da semana, e ausência de arquivo não é casa parada.</p></section>";
+  }
+  if (p.status === "refused") {
+    return '<section class="ep-faixa" data-progresso="refused"><h2>O Mandato está andando?</h2>'
+      + '<p class="ep-refused">O arquivo da faixa não leu: ' + epEsc(p.reason ?? "") + "</p></section>";
+  }
+  let h = '<section class="ep-faixa" data-progresso="ok"><h2>' + epEsc(p.titulo ?? "O Mandato está andando?") + "</h2>";
+  const prod = p.producao ?? {}, cli = p.cliente ?? {}, del = p.delta ?? {};
+  h += "<h3>Produção contra a main</h3><ul>" + (prod.metricas ?? []).map(epMetricaHtml).join("") + "</ul>";
+  h += prod.portao
+    ? '<p class="ep-faixa-portao"><strong>O portão que segura:</strong> ' + epEsc(prod.portao)
+      + '<span class="ep-faixa-fonte"> fonte: ' + epEsc(prod.portaoFonte ?? "") + ", lida em " + epEsc(prod.portaoLidoEm ?? "instante não registrado") + "</span></p>"
+    : '<p class="ep-faixa-portao">Portão <strong>não verificado</strong>: a fonte do deploy não devolveu desfecho nesta leitura.</p>';
+  h += "<h3>Até o primeiro cliente pagando</h3>";
+  if (cli.funil) h += '<p class="ep-faixa-funil">' + epEsc(cli.funil) + ".</p>";
+  h += (cli.itens ?? []).length
+    ? "<ol>" + cli.itens.map((i) => "<li><strong>" + epEsc(i.oQueFalta) + "</strong> · dono: " + epEsc(i.dono)
+        + '<div class="ep-pouso-nota">' + epEsc(i.estado) + "</div></li>").join("") + "</ol>"
+    : "<p>Lista <strong>não verificada</strong>: " + epEsc(cli.razao ?? "fonte sem itens") + ".</p>";
+  h += '<p class="ep-faixa-fonte">fonte: ' + epEsc(cli.fonte ?? "") + ", " + epEsc(cli.lidoEm ?? "sem data")
+    + (cli.nota ? ". " + epEsc(cli.nota) : "") + "</p>";
+  h += "<h3>Sete dias</h3><ul>" + (del.metricas ?? []).map(epMetricaHtml).join("") + "</ul>";
+  if (del.janela) h += '<p class="ep-faixa-fonte">janela ' + epEsc(del.janela) + ".</p>";
+  const idade = p.composedAt ? Date.now() - Date.parse(p.composedAt) : null;
+  h += '<p class="ep-faixa-fonte" data-idade="progresso">Faixa composta em ' + epEsc(p.compostoLocal ?? p.composedAt ?? "hora não registrada")
+    + (idade !== null && idade > 2 * 3600_000 ? ", há mais de duas horas: ela está velha e o mundo pode ter andado fora dela" : "")
+    + ". Cada número acima carrega a fonte e a hora dele, que não são a hora desta composição.</p></section>";
+  return h;
+}
+
 function epicosBodyHtml(data) {
   const board = epicosBoard(data);
   if (board.status === "missing") {
     return '<p class="ep-empty" data-state="missing">No records file at <code>' + epEsc(data.recordsPath)
-      + "</code>: no board is claimed.</p>";
+      + "</code>: no board is claimed.</p>" + epProgressoHtml(data.progresso) + epPousosHtml(epPousos(data.pousos));
   }
   if (board.status === "refused" && !board.refusal) {
     return '<p class="ep-refused" data-state="refused">The records file at <code>' + epEsc(data.recordsPath)
-      + "</code> does not read: " + epEsc(board.reason) + "</p>";
+      + "</code> does not read: " + epEsc(board.reason) + "</p>" + epProgressoHtml(data.progresso) + epPousosHtml(epPousos(data.pousos));
   }
   if (board.status === "refused") {
     return '<p class="ep-refused" data-state="refused" data-row="' + epEsc(board.refusal.row)
-      + '">The board is refused, no rows are drawn: ' + epEsc(board.reason) + "</p>";
+      + '">The board is refused, no rows are drawn: ' + epEsc(board.reason) + "</p>"
+      + epProgressoHtml(data.progresso) + epPousosHtml(epPousos(data.pousos));
   }
   let html = board.verdict !== null ? '<p class="ep-verdict">' + epEsc(board.verdict) + "</p>" : "";
   if (board.derivedTotals) html += '<p class="ep-legend">' + epEsc(EP_LEGEND) + "</p>";
+  html += epProgressoHtml(data.progresso);
+  html += epPousosHtml(board.pousos);
   if (!board.rows.length) {
     return html + '<p class="ep-empty" data-state="no-rows">The records file at <code>' + epEsc(data.recordsPath)
       + "</code> carries no rows.</p>";
