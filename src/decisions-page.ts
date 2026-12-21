@@ -13,9 +13,15 @@ import { surfaceStampOfPage } from "./explore.ts";
 // address. So this page answers one question first, what awaits
 // the owner, oldest at the top, each decision with its whole
 // question, its declared detail, its age, its slug and seq, and
-// its options with the suggestion marked. Below, the recent
-// answers, so a choice already made never reads as a choice
-// still owed.
+// its options with the suggestion marked. Beside the decisions
+// stand the waits in the owner's name, because a page that folds
+// one slice alone lies by omission: this one read zero while a
+// vendor verdict and a mailbox both waited on the owner's own
+// act. A wait reaches this page through one generic field,
+// ownerAction, never through a kind list Acta would have to
+// learn, and showing a wait is not deciding one, so the waits
+// section carries no control at all. Below, the recent answers,
+// so a choice already made never reads as a choice still owed.
 //
 // Below the recent answers stands the complete history, every
 // answered decision the log holds, searchable and filterable,
@@ -87,6 +93,38 @@ export interface BoardAnswered {
   outcome: string; // awaiting execution, executed, or discharged
 }
 
+// A wait in the owner's name. The page knows it is the owner's
+// from one generic field of the data, ownerAction, the act only
+// the owner can do, and from nothing else: the vocabulary of
+// wait kinds belongs to whoever embeds Acta, so this page never
+// learns a kind list and never reads a second source. A wait
+// without ownerAction is the house's own business and stays off
+// this page entirely.
+export interface BoardWait {
+  wait: string;
+  kind: string;
+  title: string;
+  owner: string;
+  ownerAction: string;
+  unlocks: string;
+  ifItStands: string;
+  readiness: string; // ready, house-first, or gated
+  since: string;
+  expiresAt: string;
+  probeAt: string;
+  probe: string;
+  declaredSeq: number;
+  declaredAt: string;
+}
+
+export interface BoardClearedWait {
+  wait: string;
+  title: string;
+  resolution: string;
+  resolvedAt: string;
+  resolvedSeq: number;
+}
+
 export interface DecisionBoard {
   open: BoardOpen[];
   recent: BoardAnswered[];
@@ -94,7 +132,26 @@ export interface DecisionBoard {
   // seq; the history re-sorts by the original answeredAt, since
   // an imported decision's seq is its import, not its day.
   answered: BoardAnswered[];
+  // Open waits carrying ownerAction, ready first, then
+  // house-first, then gated, oldest first inside each group.
+  waits: BoardWait[];
+  // Waits in the owner's name cleared in the last seven days,
+  // newest clearing first, so a card never vanishes in silence.
+  clearedWaits: BoardClearedWait[];
 }
+
+// The three readiness groups, in the order the page shows them.
+// The cut is the difference between informing and nagging: only
+// the first group is the owner's turn today, and a page that
+// presented every wait as a charge would teach the owner to
+// ignore the whole section.
+export const WAIT_GROUPS: { readiness: string; label: string }[] = [
+  { readiness: "ready", label: "Needs you now" },
+  { readiness: "house-first", label: "The house goes first" },
+  { readiness: "gated", label: "Gated, nothing for you to move" },
+];
+
+export const CLEARED_WAIT_DAYS = 7;
 
 // How many answers the page keeps in sight above the history:
 // enough that a choice made this week is findable at a glance,
@@ -121,11 +178,61 @@ function optionsOf(raw: unknown): BoardOption[] {
   return options;
 }
 
-export function decisionBoard(records: LogRecord[]): DecisionBoard {
+function textOf(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+export function decisionBoard(records: LogRecord[], now: number = Date.now()): DecisionBoard {
   const open = new Map<string, BoardOpen>();
   const declared = new Map<string, BoardOpen>();
   const answered = new Map<string, BoardAnswered>();
+  const openWaits = new Map<string, BoardWait>();
+  const clearedWaits = new Map<string, BoardClearedWait>();
   for (const record of records) {
+    if (record.slice === "waits") {
+      // The same semantics the Agora fold already uses
+      // (src/agora.ts): waitDeclared opens, waitResolved closes,
+      // and the age runs from since when the record carries it.
+      const payload = asRecord(record.payload);
+      if (!payload || typeof payload.wait !== "string") continue;
+      const id = payload.wait;
+      if (record.transition === "waitDeclared") {
+        const readiness = textOf(payload.readiness);
+        openWaits.set(id, {
+          wait: id,
+          kind: textOf(payload.kind),
+          title: textOf(payload.title),
+          owner: textOf(payload.owner),
+          ownerAction: textOf(payload.ownerAction),
+          unlocks: textOf(payload.unlocks) || textOf(payload.unlock),
+          ifItStands: textOf(payload.ifItStands),
+          readiness: WAIT_GROUPS.some((g) => g.readiness === readiness) ? readiness : "ready",
+          since: textOf(payload.since) || record.at,
+          expiresAt: textOf(payload.expiresAt),
+          probeAt: textOf(payload.probeAt),
+          probe: textOf(payload.probe),
+          declaredSeq: record.seq,
+          declaredAt: record.at,
+        });
+        // A fresh declaration is the slug's final state, so an
+        // earlier resolution of the same slug was a
+        // redisposition, never a clearing to celebrate.
+        clearedWaits.delete(id);
+      } else if (record.transition === "waitResolved") {
+        const prior = openWaits.get(id);
+        openWaits.delete(id);
+        if (prior && prior.ownerAction) {
+          clearedWaits.set(id, {
+            wait: id,
+            title: prior.title,
+            resolution: textOf(payload.resolution),
+            resolvedAt: record.at,
+            resolvedSeq: record.seq,
+          });
+        }
+      }
+      continue;
+    }
     if (record.slice !== "decisions") continue;
     const payload = asRecord(record.payload);
     if (!payload || typeof payload.decision !== "string") continue;
@@ -186,6 +293,17 @@ export function decisionBoard(records: LogRecord[]): DecisionBoard {
     ),
     recent: all.slice(0, RECENT_ANSWERS),
     answered: all,
+    waits: WAIT_GROUPS.flatMap((group) =>
+      [...openWaits.values()]
+        .filter((w) => w.ownerAction && w.readiness === group.readiness)
+        .sort((a, b) => a.since.localeCompare(b.since) || a.declaredSeq - b.declaredSeq),
+    ),
+    clearedWaits: [...clearedWaits.values()]
+      .filter((w) => {
+        const then = Date.parse(w.resolvedAt);
+        return !Number.isNaN(then) && now - then <= CLEARED_WAIT_DAYS * 86400000;
+      })
+      .sort((a, b) => b.resolvedSeq - a.resolvedSeq),
   };
 }
 
@@ -211,8 +329,20 @@ export function ageOf(instant: string, now: number): string {
 // the count beside the heading on 2026-12-18, minutes after
 // answering a queue of five, because the list alone made him
 // count cards by eye.
-export function awaitingHeading(open: BoardOpen[]): string {
-  return "Awaiting you (" + open.length + ")";
+export function awaitingHeading(open: BoardOpen[], waits: BoardWait[] = []): string {
+  return "Awaiting you (" + open.length + (open.length === 1 ? " decision" : " decisions")
+    + " · " + waits.length + (waits.length === 1 ? " wait" : " waits") + " in your name)";
+}
+
+// The line under the heading: how many of the waits are actually
+// the owner's turn now. Without it the count alone would charge
+// the owner for waits the house or a gate still holds.
+export function awaitingSummary(waits: BoardWait[]): string {
+  if (!waits.length) return "";
+  const ready = waits.filter((w) => w.readiness === "ready").length;
+  if (!ready) return "None of those waits needs you now: the house or a gate goes first, and each card says which.";
+  return ready + " of those waits " + (ready === 1 ? "is" : "are")
+    + " ready for you now. The rest are waiting on the house or on a gate, and they say so.";
 }
 
 function esc(text: string): string {
@@ -223,9 +353,20 @@ function esc(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
-export function openBlockHtml(open: BoardOpen[], answerPath: string | null, now: number): string {
+export function openBlockHtml(
+  open: BoardOpen[],
+  answerPath: string | null,
+  now: number,
+  waits: BoardWait[] = [],
+): string {
   if (!open.length) {
-    return '<p class="empty">Nothing awaits you: no decision stands open in the fold.</p>';
+    if (waits.length) {
+      const ready = waits.filter((w) => w.readiness === "ready").length;
+      return '<p class="empty">No decision stands open in the fold. That is not the whole story: '
+        + waits.length + (waits.length === 1 ? " wait below carries" : " waits below carry")
+        + " your name, " + ready + " of them ready for you now.</p>";
+    }
+    return '<p class="empty">Nothing awaits you: no decision and no wait in your name stands open in the fold.</p>';
   }
   return open
     .map((d) => {
@@ -267,6 +408,62 @@ export function openBlockHtml(open: BoardOpen[], answerPath: string | null, now:
     .join("");
 }
 
+
+// The waits section informs; it never decides. No card here
+// offers a control or a writing route of any kind, because
+// showing a wait is not answering a decision, and a test pins
+// that fence rather than trusting this comment. A wait that
+// becomes a real choice gets declared as a decision, above, in
+// the one place decisions live.
+export function waitsBlockHtml(waits: BoardWait[], cleared: BoardClearedWait[], now: number): string {
+  const groups = WAIT_GROUPS.map((group) => {
+    const cards = waits.filter((w) => w.readiness === group.readiness);
+    if (!cards.length) return "";
+    return "<h3>" + esc(group.label) + " (" + cards.length + ")</h3>"
+      + cards.map((w) => {
+        const expires = Date.parse(w.expiresAt);
+        const recordLine = !w.expiresAt ? ""
+          : !Number.isNaN(expires) && expires < now
+            ? "record expired " + esc(w.expiresAt)
+              + ": the house owes a fresh reading. The wait still stands, and the debt is the house's, not yours."
+            : "record expires " + esc(w.expiresAt)
+              + " (the house renews it" + (w.probe ? " with the probe cited" : "")
+              + "; it is not a deadline for you)";
+        const probeLine = w.probe || w.probeAt
+          ? "the house reads it again: " + esc(w.probe || w.probeAt)
+            + (w.probe && w.probeAt ? " (" + esc(w.probeAt) + ")" : "")
+          : "";
+        const foot = [
+          w.owner ? "owner: " + esc(w.owner) : "",
+          probeLine,
+          recordLine,
+        ].filter(Boolean).join("<br>");
+        return '<article class="dp-card dp-wait dp-wait-' + esc(w.readiness) + '" data-wait="'
+          + esc(w.wait) + '" data-state="wait-open">'
+          + '<p class="meta"><span class="chip' + (w.readiness === "ready" ? " live" : "") + '">wait</span> <strong>'
+          + esc(ageOf(w.since, now)) + "</strong>"
+          + " · " + esc(w.wait) + " · seq " + w.declaredSeq
+          + " · since " + esc(w.since) + "</p>"
+          + '<p class="dp-question">' + esc(w.title || w.wait) + "</p>"
+          + '<p><span class="dp-label">Only you can</span><br>' + esc(w.ownerAction) + "</p>"
+          + (w.unlocks ? '<p><span class="dp-label">What it unlocks</span><br>' + esc(w.unlocks) + "</p>" : "")
+          + (w.ifItStands ? '<p><span class="dp-label">If it stands</span><br>' + esc(w.ifItStands) + "</p>" : "")
+          + (foot ? '<p class="meta">' + foot + "</p>" : "")
+          + "</article>";
+      }).join("");
+  }).join("");
+  const clearedHtml = !cleared.length ? ""
+    : "<h3>Recently cleared (" + cleared.length + ")</h3>"
+      + cleared.map((w) =>
+        '<div class="row" data-wait="' + esc(w.wait) + '" data-state="wait-cleared">'
+        + '<span class="chip ok">cleared</span> <strong>' + esc(w.title || w.wait) + "</strong>"
+        + '<div class="meta">' + esc(w.wait) + " · seq " + w.resolvedSeq
+        + " · cleared " + esc(w.resolvedAt) + "</div>"
+        + (w.resolution ? '<div class="dp-was">' + esc(w.resolution) + "</div>" : "")
+        + "</div>").join("");
+  return groups + clearedHtml;
+}
+
 export function recentBlockHtml(recent: BoardAnswered[]): string {
   if (!recent.length) return '<p class="empty">No answer stands in the fold yet.</p>';
   return recent
@@ -288,6 +485,13 @@ export function recentBlockHtml(recent: BoardAnswered[]): string {
 // text the page embeds.
 export const BOARD_SCRIPT = `
 const RECENT_ANSWERS = ${RECENT_ANSWERS};
+const WAIT_GROUPS = [
+  { readiness: "ready", label: "Needs you now" },
+  { readiness: "house-first", label: "The house goes first" },
+  { readiness: "gated", label: "Gated, nothing for you to move" },
+];
+const CLEARED_WAIT_DAYS = ${CLEARED_WAIT_DAYS};
+function dpTextOf(value) { return typeof value === "string" ? value : ""; }
 function dpAsRecord(payload) {
   return typeof payload === "object" && payload !== null ? payload : null;
 }
@@ -301,11 +505,51 @@ function dpOptionsOf(raw) {
   }
   return options;
 }
-function decisionBoard(records) {
+function decisionBoard(records, now = Date.now()) {
   const open = new Map();
   const declared = new Map();
   const answered = new Map();
+  const openWaits = new Map();
+  const clearedWaits = new Map();
   for (const record of records) {
+    if (record.slice === "waits") {
+      const payload = dpAsRecord(record.payload);
+      if (!payload || typeof payload.wait !== "string") continue;
+      const id = payload.wait;
+      if (record.transition === "waitDeclared") {
+        const readiness = dpTextOf(payload.readiness);
+        openWaits.set(id, {
+          wait: id,
+          kind: dpTextOf(payload.kind),
+          title: dpTextOf(payload.title),
+          owner: dpTextOf(payload.owner),
+          ownerAction: dpTextOf(payload.ownerAction),
+          unlocks: dpTextOf(payload.unlocks) || dpTextOf(payload.unlock),
+          ifItStands: dpTextOf(payload.ifItStands),
+          readiness: WAIT_GROUPS.some((g) => g.readiness === readiness) ? readiness : "ready",
+          since: dpTextOf(payload.since) || record.at,
+          expiresAt: dpTextOf(payload.expiresAt),
+          probeAt: dpTextOf(payload.probeAt),
+          probe: dpTextOf(payload.probe),
+          declaredSeq: record.seq,
+          declaredAt: record.at,
+        });
+        clearedWaits.delete(id);
+      } else if (record.transition === "waitResolved") {
+        const prior = openWaits.get(id);
+        openWaits.delete(id);
+        if (prior && prior.ownerAction) {
+          clearedWaits.set(id, {
+            wait: id,
+            title: prior.title,
+            resolution: dpTextOf(payload.resolution),
+            resolvedAt: record.at,
+            resolvedSeq: record.seq,
+          });
+        }
+      }
+      continue;
+    }
     if (record.slice !== "decisions") continue;
     const payload = dpAsRecord(record.payload);
     if (!payload || typeof payload.decision !== "string") continue;
@@ -357,6 +601,16 @@ function decisionBoard(records) {
     open: [...open.values()].sort((a, b) => a.declaredAt.localeCompare(b.declaredAt) || a.declaredSeq - b.declaredSeq),
     recent: all.slice(0, RECENT_ANSWERS),
     answered: all,
+    waits: WAIT_GROUPS.flatMap((group) =>
+      [...openWaits.values()]
+        .filter((w) => w.ownerAction && w.readiness === group.readiness)
+        .sort((a, b) => a.since.localeCompare(b.since) || a.declaredSeq - b.declaredSeq)),
+    clearedWaits: [...clearedWaits.values()]
+      .filter((w) => {
+        const then = Date.parse(w.resolvedAt);
+        return !Number.isNaN(then) && now - then <= CLEARED_WAIT_DAYS * 86400000;
+      })
+      .sort((a, b) => b.resolvedSeq - a.resolvedSeq),
   };
 }
 function ageOf(instant, now) {
@@ -370,14 +624,30 @@ function ageOf(instant, now) {
   const days = Math.floor(hours / 24);
   return days + (days === 1 ? " day " : " days ") + (hours % 24) + "h old";
 }
-function awaitingHeading(open) {
-  return "Awaiting you (" + open.length + ")";
+function awaitingHeading(open, waits = []) {
+  return "Awaiting you (" + open.length + (open.length === 1 ? " decision" : " decisions")
+    + " \\u00b7 " + waits.length + (waits.length === 1 ? " wait" : " waits") + " in your name)";
+}
+function awaitingSummary(waits) {
+  if (!waits.length) return "";
+  const ready = waits.filter((w) => w.readiness === "ready").length;
+  if (!ready) return "None of those waits needs you now: the house or a gate goes first, and each card says which.";
+  return ready + " of those waits " + (ready === 1 ? "is" : "are")
+    + " ready for you now. The rest are waiting on the house or on a gate, and they say so.";
 }
 function dpEsc(text) {
   return String(text).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
-function openBlockHtml(open, answerPath, now) {
-  if (!open.length) return '<p class="empty">Nothing awaits you: no decision stands open in the fold.</p>';
+function openBlockHtml(open, answerPath, now, waits = []) {
+  if (!open.length) {
+    if (waits.length) {
+      const ready = waits.filter((w) => w.readiness === "ready").length;
+      return '<p class="empty">No decision stands open in the fold. That is not the whole story: '
+        + waits.length + (waits.length === 1 ? " wait below carries" : " waits below carry")
+        + " your name, " + ready + " of them ready for you now.</p>";
+    }
+    return '<p class="empty">Nothing awaits you: no decision and no wait in your name stands open in the fold.</p>';
+  }
   return open.map((d) => {
     const choices = !d.options.length ? "" : answerPath
       ? '<div class="dp-answer">' + d.options.map((o) =>
@@ -398,6 +668,54 @@ function openBlockHtml(open, answerPath, now) {
       + (d.detail ? '<p class="dp-detail">' + dpEsc(d.detail) + "</p>" : "")
       + choices + "</article>";
   }).join("");
+}
+function waitsBlockHtml(waits, cleared, now) {
+  const groups = WAIT_GROUPS.map((group) => {
+    const cards = waits.filter((w) => w.readiness === group.readiness);
+    if (!cards.length) return "";
+    return "<h3>" + dpEsc(group.label) + " (" + cards.length + ")</h3>"
+      + cards.map((w) => {
+        const expires = Date.parse(w.expiresAt);
+        const recordLine = !w.expiresAt ? ""
+          : !Number.isNaN(expires) && expires < now
+            ? "record expired " + dpEsc(w.expiresAt)
+              + ": the house owes a fresh reading. The wait still stands, and the debt is the house's, not yours."
+            : "record expires " + dpEsc(w.expiresAt)
+              + " (the house renews it" + (w.probe ? " with the probe cited" : "")
+              + "; it is not a deadline for you)";
+        const probeLine = w.probe || w.probeAt
+          ? "the house reads it again: " + dpEsc(w.probe || w.probeAt)
+            + (w.probe && w.probeAt ? " (" + dpEsc(w.probeAt) + ")" : "")
+          : "";
+        const foot = [
+          w.owner ? "owner: " + dpEsc(w.owner) : "",
+          probeLine,
+          recordLine,
+        ].filter(Boolean).join("<br>");
+        return '<article class="dp-card dp-wait dp-wait-' + dpEsc(w.readiness) + '" data-wait="'
+          + dpEsc(w.wait) + '" data-state="wait-open">'
+          + '<p class="meta"><span class="chip' + (w.readiness === "ready" ? " live" : "") + '">wait</span> <strong>'
+          + dpEsc(ageOf(w.since, now)) + "</strong>"
+          + " \\u00b7 " + dpEsc(w.wait) + " \\u00b7 seq " + w.declaredSeq
+          + " \\u00b7 since " + dpEsc(w.since) + "</p>"
+          + '<p class="dp-question">' + dpEsc(w.title || w.wait) + "</p>"
+          + '<p><span class="dp-label">Only you can</span><br>' + dpEsc(w.ownerAction) + "</p>"
+          + (w.unlocks ? '<p><span class="dp-label">What it unlocks</span><br>' + dpEsc(w.unlocks) + "</p>" : "")
+          + (w.ifItStands ? '<p><span class="dp-label">If it stands</span><br>' + dpEsc(w.ifItStands) + "</p>" : "")
+          + (foot ? '<p class="meta">' + foot + "</p>" : "")
+          + "</article>";
+      }).join("");
+  }).join("");
+  const clearedHtml = !cleared.length ? ""
+    : "<h3>Recently cleared (" + cleared.length + ")</h3>"
+      + cleared.map((w) =>
+        '<div class="row" data-wait="' + dpEsc(w.wait) + '" data-state="wait-cleared">'
+        + '<span class="chip ok">cleared</span> <strong>' + dpEsc(w.title || w.wait) + "</strong>"
+        + '<div class="meta">' + dpEsc(w.wait) + " \\u00b7 seq " + w.resolvedSeq
+        + " \\u00b7 cleared " + dpEsc(w.resolvedAt) + "</div>"
+        + (w.resolution ? '<div class="dp-was">' + dpEsc(w.resolution) + "</div>" : "")
+        + "</div>").join("");
+  return groups + clearedHtml;
 }
 function recentBlockHtml(recent) {
   if (!recent.length) return '<p class="empty">No answer stands in the fold yet.</p>';
@@ -820,8 +1138,10 @@ function render(records) {
   document.getElementById("entries-line").textContent =
     records.length + " entries \\u00b7 version " + (records.length ? records[records.length - 1].version : 0)
     + " \\u00b7 " + board.open.length + (board.open.length === 1 ? " decision awaits you" : " decisions await you");
-  document.getElementById("dp-awaiting-title").textContent = awaitingHeading(board.open);
-  document.getElementById("dp-open").innerHTML = openBlockHtml(board.open, DATA.answer || null, Date.now());
+  document.getElementById("dp-awaiting-title").textContent = awaitingHeading(board.open, board.waits);
+  document.getElementById("dp-awaiting-summary").textContent = awaitingSummary(board.waits);
+  document.getElementById("dp-open").innerHTML = openBlockHtml(board.open, DATA.answer || null, Date.now(), board.waits);
+  document.getElementById("dp-waits").innerHTML = waitsBlockHtml(board.waits, board.clearedWaits, Date.now());
   document.getElementById("dp-recent").innerHTML = recentBlockHtml(board.recent);
   dpRenderHistory(board);
 }
@@ -912,6 +1232,11 @@ ${LIVE_CLOCK_SCRIPT}startLiveClock({
             padding: 0 0.35rem; background: #fff8e2; white-space: nowrap; }
   .dp-options { margin: 0; padding-left: 1.2rem; }
   .dp-was { color: #555; font-size: 0.85rem; }
+  h3 { font-size: 0.92rem; font-weight: 600; margin: 1rem 0 0.4rem; }
+  .dp-wait-house-first { border-left-color: #7a8a9a; }
+  .dp-wait-gated { border-left-color: #c9c9c0; background: #fbfbfa; }
+  .dp-wait p { margin: 0.35rem 0; font-size: 0.9rem; }
+  .dp-label { color: #555; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
   nav a { color: #333; }
   .dp-hist { border-bottom: 1px solid #d8d8d2; padding: 0.8rem 0; }
   .dp-hist .meta { overflow-wrap: anywhere; }
@@ -935,9 +1260,11 @@ ${LIVE_CLOCK_SCRIPT}startLiveClock({
 <p class="meta" id="entries-line"></p>
 <p class="meta" id="live-line">live: connecting…</p>
 <section><h2 id="dp-awaiting-title">Awaiting you</h2>
+<p class="meta" id="dp-awaiting-summary"></p>
 <p class="meta" id="dp-answer-line"></p>
 <noscript><p class="meta">Answering needs scripting: with it off, this page renders every open decision and its options, read-only.</p></noscript>
-<div id="dp-open"></div></section>
+<div id="dp-open"></div>
+<div id="dp-waits"></div></section>
 <section class="panel"><h2>Recently answered</h2><div id="dp-recent"></div></section>
 <section class="panel"><details class="dp-history" id="dp-history">
 <summary id="dp-history-title">Complete history</summary>
@@ -975,9 +1302,11 @@ ${script}
     .replace('<meta charset="utf-8">', `<meta charset="utf-8">\n<meta name="acta-surface" content="${stamp}">`)
     .replace(
       '<h2 id="dp-awaiting-title">Awaiting you</h2>',
-      () => `<h2 id="dp-awaiting-title">${awaitingHeading(board.open)}</h2>`,
+      () => `<h2 id="dp-awaiting-title">${awaitingHeading(board.open, board.waits)}</h2>`,
     )
-    .replace('<div id="dp-open"></div>', () => `<div id="dp-open">${openBlockHtml(board.open, null, Date.now())}</div>`)
+    .replace('<p class="meta" id="dp-awaiting-summary"></p>', () => `<p class="meta" id="dp-awaiting-summary">${esc(awaitingSummary(board.waits))}</p>`)
+    .replace('<div id="dp-open"></div>', () => `<div id="dp-open">${openBlockHtml(board.open, null, Date.now(), board.waits)}</div>`)
+    .replace('<div id="dp-waits"></div>', () => `<div id="dp-waits">${waitsBlockHtml(board.waits, board.clearedWaits, Date.now())}</div>`)
     .replace('<div id="dp-recent"></div>', () => `<div id="dp-recent">${recentBlockHtml(board.recent)}</div>`)
     .replace(">Complete history</summary>", `>Complete history (${rows.length} answered decisions)</summary>`)
     .replace('<div id="dp-history-summary"></div>', () => `<div id="dp-history-summary">${historySummaryHtml(rows, archive)}</div>`)

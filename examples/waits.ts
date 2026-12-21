@@ -20,6 +20,23 @@ import { defineActa, type ApplyMeta } from "../src/index.ts";
 // may be declared again later: a new wait under an old name is a
 // new fact, so only an OPEN duplicate is refused.
 //
+// A wait may also carry the fields the owner's page needs to
+// tell the truth about it: a human title, the owner, ownerAction
+// (the act only the owner can do), unlocks, ifItStands,
+// readiness (ready, house-first or gated), and probeAt plus
+// probe, when and with what the house reads the condition again.
+// All of them stay optional in this generic schema. ownerAction
+// is the one that matters most: the decisions page shows a wait
+// in the owner's name exactly when the data carries ownerAction,
+// never by learning a list of kind names, because the kind
+// vocabulary belongs to whoever embeds Acta and the page is
+// free of configuration by design. Whoever owns a kind that
+// means "the owner's act" should make their own guard refuse
+// that kind without these fields, since a wait in the owner's
+// name that cannot name the act is the original defect being
+// born again. No secret value ever belongs in any of these
+// fields; they name acts and probes, never credentials.
+//
 // The fold is `waits: { open, resolved }`. Each open entry carries
 // the declared facts plus declaredSeq and declaredAt, copied from
 // the record's own stamp (the third argument of apply), so a wait
@@ -29,6 +46,8 @@ import { defineActa, type ApplyMeta } from "../src/index.ts";
 
 export const WAIT_KINDS = ["portao-externo", "gargalo-george", "gargalo-deco", "ambiente"] as const;
 
+export const WAIT_READINESS = ["ready", "house-first", "gated"] as const;
+
 export interface OpenWait {
   wait: string;
   kind: string;
@@ -36,6 +55,14 @@ export interface OpenWait {
   since?: string;
   expiresAt?: string;
   detail?: string;
+  title?: string;
+  owner?: string;
+  ownerAction?: string;
+  unlocks?: string;
+  ifItStands?: string;
+  readiness?: string;
+  probeAt?: string;
+  probe?: string;
   declaredSeq: number;
   declaredAt: string;
 }
@@ -70,6 +97,14 @@ const WaitsState = {
           since: { type: "string" },
           expiresAt: { type: "string" },
           detail: { type: "string" },
+          title: { type: "string" },
+          owner: { type: "string" },
+          ownerAction: { type: "string" },
+          unlocks: { type: "string" },
+          ifItStands: { type: "string" },
+          readiness: { type: "string", enum: [...WAIT_READINESS] },
+          probeAt: { type: "string" },
+          probe: { type: "string" },
           declaredSeq: { type: "integer" },
           declaredAt: { type: "string" },
         },
@@ -106,6 +141,14 @@ const WaitDeclaredInput = {
     since: { type: "string", minLength: 1 },
     expiresAt: { type: "string", minLength: 1 },
     detail: { type: "string" },
+    title: { type: "string" },
+    owner: { type: "string" },
+    ownerAction: { type: "string" },
+    unlocks: { type: "string" },
+    ifItStands: { type: "string" },
+    readiness: { type: "string", enum: [...WAIT_READINESS] },
+    probeAt: { type: "string", minLength: 1 },
+    probe: { type: "string" },
   },
 };
 
@@ -145,6 +188,14 @@ export function applyWaitDeclared(slice: unknown, payload: unknown, meta: ApplyM
     ...(p.since !== undefined ? { since: p.since } : {}),
     ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
     ...(p.detail !== undefined ? { detail: p.detail } : {}),
+    ...(p.title !== undefined ? { title: p.title } : {}),
+    ...(p.owner !== undefined ? { owner: p.owner } : {}),
+    ...(p.ownerAction !== undefined ? { ownerAction: p.ownerAction } : {}),
+    ...(p.unlocks !== undefined ? { unlocks: p.unlocks } : {}),
+    ...(p.ifItStands !== undefined ? { ifItStands: p.ifItStands } : {}),
+    ...(p.readiness !== undefined ? { readiness: p.readiness } : {}),
+    ...(p.probeAt !== undefined ? { probeAt: p.probeAt } : {}),
+    ...(p.probe !== undefined ? { probe: p.probe } : {}),
     declaredSeq: meta.seq,
     declaredAt: meta.at,
   };

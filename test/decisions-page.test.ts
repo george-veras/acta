@@ -14,7 +14,9 @@ import {
   historyMatches,
   historyRows,
   historySummaryHtml,
+  awaitingSummary,
   openBlockHtml,
+  waitsBlockHtml,
   readDecisionsArchive,
   recentBlockHtml,
   renderDecisionsHtml,
@@ -153,9 +155,9 @@ test("the awaiting heading counts the same open list the section renders", () =>
       .slice(html.indexOf('<div id="dp-open">'), html.indexOf("Recently answered"))
       .split('data-state="open"').length - 1;
   const cases: { records: LogRecord[]; heading: string; open: number }[] = [
-    { records: [], heading: "Awaiting you (0)", open: 0 },
-    { records: [LOG[0]], heading: "Awaiting you (1)", open: 1 },
-    { records: LOG, heading: "Awaiting you (2)", open: 2 },
+    { records: [], heading: "Awaiting you (0 decisions · 0 waits in your name)", open: 0 },
+    { records: [LOG[0]], heading: "Awaiting you (1 decision · 0 waits in your name)", open: 1 },
+    { records: LOG, heading: "Awaiting you (2 decisions · 0 waits in your name)", open: 2 },
   ];
   for (const { records, heading, open } of cases) {
     const board = decisionBoard(records);
@@ -175,12 +177,12 @@ test("the awaiting heading counts the same open list the section renders", () =>
     ...LOG,
     record(6, "decisionAnswered", { decision: "older", option: "yes" }),
   ]);
-  assert.equal(awaitingHeading(answered.open), "Awaiting you (1)");
+  assert.equal(awaitingHeading(answered.open), "Awaiting you (1 decision · 0 waits in your name)");
   assert.deepEqual(answered.open.map((d) => d.decision), ["newer"]);
   const html = renderDecisionsHtml("/tmp/operation.jsonl", LOG, {});
   assert.ok(
     html.includes(
-      'document.getElementById("dp-awaiting-title").textContent = awaitingHeading(board.open);',
+      'document.getElementById("dp-awaiting-title").textContent = awaitingHeading(board.open, board.waits);',
     ),
   );
   assert.ok(
@@ -317,4 +319,184 @@ test("the page keeps the queue first and folds the history below it", () => {
   assert.match(html, /id="dp-q"/);
   assert.match(html, /All areas/);
   assert.match(html, /2 of 2 answered decisions shown/);
+});
+
+// Waits in the owner's name, beside the decisions. Every
+// fixture here is invented; no live operation data rides in a
+// public test.
+
+function waitRecord(seq: number, transition: string, payload: unknown, at: string): LogRecord {
+  return { ...record(seq, transition, payload, at), slice: "waits" };
+}
+
+const NOW = Date.parse("2026-12-19T15:25:00.000Z");
+
+function ownerWait(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    wait: "vendor-login",
+    kind: "human-bottleneck",
+    title: "Sign in to the vendor console",
+    owner: "the owner, for the sign-in; the house for the reading after",
+    ownerAction: "Sign in once and leave the session alive. No credential passes through this page.",
+    unlocks: "The house reads the verdict whole.",
+    ifItStands: "The verdict stays unread and nobody knows what it says.",
+    readiness: "ready",
+    since: "2026-12-18T14:26:36.000Z",
+    expiresAt: "2026-12-21T17:00:00.000Z",
+    probeAt: "2026-12-21T16:00:00.000Z",
+    probe: "the Monday probe, as a safety net",
+    ...over,
+  };
+}
+
+const WAITS: LogRecord[] = [
+  waitRecord(10, "waitDeclared", ownerWait(), "2026-12-18T20:00:00.000Z"),
+  waitRecord(11, "waitDeclared", ownerWait({
+    wait: "mailbox-reconnect", title: "Reconnect the mailbox",
+    since: "2026-12-15T00:00:00.000Z", expiresAt: "2026-12-19T20:00:00.000Z",
+  }), "2026-12-18T20:01:00.000Z"),
+  waitRecord(12, "waitDeclared", ownerWait({
+    wait: "store-submission", title: "Record and submit the build", readiness: "house-first",
+    since: "2026-12-16T23:46:00.000Z",
+  }), "2026-12-18T20:02:00.000Z"),
+  waitRecord(13, "waitDeclared", ownerWait({
+    wait: "pricing-gates", title: "Pricing package behind its gates", readiness: "gated",
+    since: "2026-12-17T06:03:00.000Z",
+  }), "2026-12-18T20:03:00.000Z"),
+  // The house's own wait: no ownerAction, so it never reaches
+  // the owner's page, whatever its kind claims.
+  waitRecord(14, "waitDeclared", {
+    wait: "house-verification", kind: "human-bottleneck",
+    unlock: "a verification run", since: "2026-12-19T00:00:00.000Z",
+  }, "2026-12-19T00:00:00.000Z"),
+];
+
+test("zero decisions with waits standing never says nothing awaits you", () => {
+  const board = decisionBoard(WAITS, NOW);
+  assert.equal(board.open.length, 0);
+  assert.equal(board.waits.length, 4);
+  const html = renderDecisionsHtml("/tmp/operation.jsonl", WAITS, { answerPath: "/agora/answer" });
+  // The embedded records may carry the words; the painted page
+  // may not. Slice the paint out before judging it.
+  const paint = html.slice(0, html.indexOf('<script type="application/json"'));
+  assert.doesNotMatch(paint, /Nothing awaits you/);
+  assert.match(paint, /Awaiting you \(0 decisions · 4 waits in your name\)/);
+  assert.match(paint, /2 of those waits are ready for you now/);
+  assert.match(paint, /That is not the whole story: 4 waits below carry your name, 2 of them ready/);
+  // The heading counts equal the lists they head.
+  assert.equal(paint.split('data-state="wait-open"').length - 1, board.waits.length);
+  assert.equal(paint.split('data-state="open"').length - 1, board.open.length);
+});
+
+test("nothing awaits you only when both counts are zero", () => {
+  assert.match(openBlockHtml([], null, NOW, []), /Nothing awaits you/);
+  const board = decisionBoard(WAITS, NOW);
+  assert.doesNotMatch(openBlockHtml([], null, NOW, board.waits), /Nothing awaits you/);
+});
+
+test("a wait without ownerAction never leaks into the owner's groups", () => {
+  const board = decisionBoard(WAITS, NOW);
+  assert.ok(!board.waits.some((w) => w.wait === "house-verification"));
+  assert.doesNotMatch(waitsBlockHtml(board.waits, board.clearedWaits, NOW), /house-verification/);
+});
+
+test("groups stand in order, oldest first, and an empty group leaves no orphan title", () => {
+  const board = decisionBoard(WAITS, NOW);
+  assert.deepEqual(board.waits.map((w) => w.wait),
+    ["mailbox-reconnect", "vendor-login", "store-submission", "pricing-gates"]);
+  const html = waitsBlockHtml(board.waits, [], NOW);
+  assert.ok(html.indexOf("Needs you now (2)") < html.indexOf("The house goes first (1)"));
+  assert.ok(html.indexOf("The house goes first (1)") < html.indexOf("Gated, nothing for you to move (1)"));
+  assert.match(html, /4 days 15h old/);
+  assert.match(html, /Only you can/);
+  assert.match(html, /What it unlocks/);
+  assert.match(html, /If it stands/);
+  assert.match(html, /the house reads it again: the Monday probe/);
+  const onlyReady = waitsBlockHtml(board.waits.filter((w) => w.readiness === "ready"), [], NOW);
+  assert.doesNotMatch(onlyReady, /house goes first|Gated/);
+});
+
+test("a resolved wait leaves the open list and stands in recently cleared with its fact", () => {
+  const records = [...WAITS, waitRecord(20, "waitResolved",
+    { wait: "mailbox-reconnect", resolution: "The mailbox opened on a fresh probe." },
+    "2026-12-19T14:00:00.000Z")];
+  const board = decisionBoard(records, NOW);
+  assert.equal(board.waits.length, 3);
+  assert.equal(board.clearedWaits.length, 1);
+  assert.equal(board.clearedWaits[0].title, "Reconnect the mailbox");
+  const html = waitsBlockHtml(board.waits, board.clearedWaits, NOW);
+  assert.match(html, /Recently cleared \(1\)/);
+  assert.match(html, /The mailbox opened on a fresh probe\./);
+  // Past seven days the clearing retires on its own.
+  assert.equal(decisionBoard(records, NOW + 8 * 86400000).clearedWaits.length, 0);
+});
+
+test("a redisposition of the same slug leaves one open card and no false clearing", () => {
+  const records = [
+    waitRecord(10, "waitDeclared", ownerWait(), "2026-12-18T20:00:00.000Z"),
+    waitRecord(11, "waitResolved",
+      { wait: "vendor-login", resolution: "Redisposition to carry the new fields, not a clearing." },
+      "2026-12-19T10:00:00.000Z"),
+    waitRecord(12, "waitDeclared", ownerWait({ title: "Sign in, fields complete" }),
+      "2026-12-19T10:00:30.000Z"),
+  ];
+  const board = decisionBoard(records, NOW);
+  assert.equal(board.waits.length, 1);
+  assert.equal(board.clearedWaits.length, 0);
+  // The age still runs from the original since.
+  assert.equal(board.waits[0].since, "2026-12-18T14:26:36.000Z");
+  assert.match(waitsBlockHtml(board.waits, board.clearedWaits, NOW), /1 day 0h old/);
+});
+
+test("an expired record names the house's debt; a live one says expiry is not your deadline", () => {
+  const records = [waitRecord(10, "waitDeclared",
+    ownerWait({ expiresAt: "2026-12-19T10:00:00.000Z" }), "2026-12-18T20:00:00.000Z")];
+  const expired = decisionBoard(records, NOW);
+  assert.equal(expired.waits.length, 1); // expiry never drops the card
+  assert.match(waitsBlockHtml(expired.waits, [], NOW),
+    /the house owes a fresh reading\. The wait still stands, and the debt is the house's, not yours/);
+  const live = decisionBoard(WAITS, NOW);
+  assert.match(waitsBlockHtml(live.waits, [], NOW), /it is not a deadline for you/);
+});
+
+test("the waits section carries no button, no form and no writing route", () => {
+  const board = decisionBoard([...WAITS,
+    waitRecord(20, "waitResolved", { wait: "pricing-gates", resolution: "The gates opened." },
+      "2026-12-19T14:00:00.000Z")], NOW);
+  const html = waitsBlockHtml(board.waits, board.clearedWaits, NOW);
+  assert.doesNotMatch(html, /<button|<form|<input|<select|<a\s|fetch\(|POST|data-dp-answer|\/agora\/answer|action=/i);
+});
+
+test("wait text carrying HTML comes out escaped", () => {
+  const records = [waitRecord(10, "waitDeclared", ownerWait({
+    title: 'A <script>alert("x")</script> title',
+    ownerAction: "Do <b>this</b> & that",
+  }), "2026-12-18T20:00:00.000Z")];
+  const html = waitsBlockHtml(decisionBoard(records, NOW).waits, [], NOW);
+  assert.doesNotMatch(html, /<script>|<b>this/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.match(html, /&lt;b&gt;this&lt;\/b&gt; &amp; that/);
+});
+
+test("the mirror returns the same bytes as the typed form for waits too", () => {
+  const mirror = new Function(
+    `${BOARD_SCRIPT}; return { decisionBoard, openBlockHtml, waitsBlockHtml, awaitingHeading, awaitingSummary };`,
+  )() as {
+    decisionBoard: typeof decisionBoard;
+    openBlockHtml: typeof openBlockHtml;
+    waitsBlockHtml: typeof waitsBlockHtml;
+    awaitingHeading: typeof awaitingHeading;
+    awaitingSummary: typeof awaitingSummary;
+  };
+  const records = [...LOG, ...WAITS,
+    waitRecord(20, "waitResolved", { wait: "mailbox-reconnect", resolution: "Opened." },
+      "2026-12-19T14:00:00.000Z")];
+  const typed = decisionBoard(records, NOW);
+  assert.deepEqual(mirror.decisionBoard(records, NOW), typed);
+  assert.equal(mirror.waitsBlockHtml(typed.waits, typed.clearedWaits, NOW),
+    waitsBlockHtml(typed.waits, typed.clearedWaits, NOW));
+  assert.equal(mirror.openBlockHtml([], null, NOW, typed.waits), openBlockHtml([], null, NOW, typed.waits));
+  assert.equal(mirror.awaitingHeading(typed.open, typed.waits), awaitingHeading(typed.open, typed.waits));
+  assert.equal(mirror.awaitingSummary(typed.waits), awaitingSummary(typed.waits));
+  assert.equal(mirror.waitsBlockHtml([], [], NOW), waitsBlockHtml([], [], NOW));
 });
