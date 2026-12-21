@@ -204,3 +204,72 @@ test("the page's first paint carries the board drawn server-side, the data embed
   assert.equal(stampOf(moved), stampOf(html), "a recomposition keeps the code stamp");
   assert.notEqual(versionOf(moved), versionOf(html), "a recomposition moves the version the clock compares");
 });
+
+const POUSOS = {
+  status: "ok",
+  titulo: "Pousos recentes",
+  janela: "Os últimos 7 dias no fuso da casa: 3 pousos na janela.",
+  nota: "Pouso é merge na main, não é deploy.",
+  composedAt: "2026-12-21T14:30:00Z",
+  dias: [
+    {
+      rotulo: "ontem, 20/12", aberto: true, quantos: 99,
+      itens: [
+        { hora: "23:35", horaFonte: "merge", nome: "As 38 colunas ganham fuso", frente: "colunas-com-fuso",
+          epico: "Sofia e intake", repo: "Mandato", pr: "423",
+          link: "https://github.com/george-veras/mandato/pull/423", notas: [] },
+        { hora: "15:24", horaFonte: "merge", nome: "acta-batch-transitions", frente: "acta-batch-transitions",
+          epico: null, repo: "Acta", pr: "36",
+          link: "https://github.com/george-veras/acta/pull/36",
+          notas: ["nasceu sem landed no log e a passada reparou pelo ato de pouso"] },
+        { hora: "18:53", horaFonte: "landed", nome: "continuidade-156-aprovada", frente: "continuidade-156-aprovada",
+          epico: null, repo: "Mandato", pr: "420", link: "javascript:alert(1)",
+          notas: ["sem etiqueta com este PR"] },
+      ],
+    },
+    { rotulo: "19/12", aberto: false, quantos: 0, itens: [] },
+  ],
+};
+
+test("recent landings render above the rows, with window, link, epic or its named absence", () => {
+  const comPousos = { ...source(FIXTURE), pousos: POUSOS };
+  const board = epicosBoard(comPousos);
+  assert.equal(board.pousos.status, "ok");
+  assert.equal(board.pousos.dias[0].quantos, 3, "the count is the items drawn, never the stored claim");
+  assert.equal(board.pousos.dias[0].itens[2].link, null, "a non-https link never becomes an anchor");
+  const html = S.epicosBodyHtml(comPousos);
+  assert.ok(html.indexOf('data-pousos="ok"') < html.indexOf('class="ep-row"'), "landings sit above the epic rows");
+  assert.match(html, /Os últimos 7 dias no fuso da casa/);
+  assert.match(html, /Pouso é merge na main, não é deploy/);
+  assert.match(html, /<h3>ontem, 20\/12: 3 pousos de PR<\/h3>/);
+  assert.match(html, /href="https:\/\/github\.com\/george-veras\/mandato\/pull\/423">PR 423<\/a>/);
+  assert.match(html, /ep-epico-chip">Sofia e intake</);
+  assert.match(html, /pull\/36">PR 36<\/a> · Acta/);
+  assert.match(html, /sem épico no registro/);
+  assert.match(html, /nasceu sem landed no log/);
+  assert.match(html, /18:53 \(hora da declaração, o registro não tem a do merge\)/);
+  assert.doesNotMatch(html, /javascript:/);
+  assert.match(html, /<details><summary>19\/12: 0 pousos de PR<\/summary>/, "older days fold, empty days included");
+});
+
+test("a missing or refused landings file says so on the page instead of dropping the section", () => {
+  assert.match(S.epicosBodyHtml(source(FIXTURE)), /data-pousos="missing"[\s\S]*ausência de arquivo não é ausência de pouso/);
+  const recusado = { ...source(FIXTURE), pousos: { status: "refused", reason: "pousos.json não leu como JSON" } };
+  assert.match(S.epicosBodyHtml(recusado), /data-pousos="refused"[\s\S]*não leu como JSON/);
+  assert.equal(epicosBoard(source(FIXTURE)).status, "ok", "the board itself never refuses over landings");
+});
+
+test("the mirror and the typed form agree on landings", () => {
+  const comPousos = { ...source(FIXTURE), pousos: POUSOS };
+  assert.deepEqual(S.epicosBoard(comPousos), epicosBoard(comPousos));
+});
+
+test("a refused board does not take the landings down with it, and the landings carry their own age", () => {
+  const quebrado = { ...withRows([row("x", { total: 1, pousadas: 5 })]), pousos: POUSOS };
+  const html = S.epicosBodyHtml(quebrado);
+  assert.match(html, /The board is refused/);
+  assert.match(html, /data-pousos="ok"/, "each file falls alone");
+  assert.match(html, /data-idade="pousos">Pousos compostos em/);
+  const velho = { ...source(FIXTURE), pousos: { ...POUSOS, composedAt: "2026-12-15T14:30:00Z" } };
+  assert.match(S.epicosBodyHtml(velho), /a lista está velha/);
+});

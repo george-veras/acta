@@ -42,12 +42,51 @@ export interface EpicosSource {
   composedAt: string | null;
   verdict: string | null;
   rows: unknown[];
+  // Recent landings from pousos.json beside the board, or the named
+  // absence. Optional on purpose: an older host without the file
+  // still serves its board, with the absence said on the page.
+  pousos?: unknown;
+  progresso?: unknown;
 }
 
 export const EPICOS_FILE = "epicos.json";
+export const POUSOS_FILE = "pousos.json";
+export const PROGRESSO_FILE = "progresso.json";
+
+// The landings file, read fresh beside the board. Shape checking
+// stops at the door the view needs (an object carrying dias); the
+// view normalizes item by item, so one malformed landing drops
+// itself instead of refusing the board the owner came to read.
+export function readPousosSource(recordsPath: string): unknown {
+  const path = join(dirname(recordsPath), POUSOS_FILE);
+  if (!existsSync(path)) return { status: "missing" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch (caught) {
+    return { status: "refused", reason: "pousos.json não leu como JSON: " + messageOf(caught) };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)
+      || !Array.isArray((parsed as Record<string, unknown>).dias)) {
+    return { status: "refused", reason: "pousos.json não tem a forma { janela, nota, dias }" };
+  }
+  return { ...(parsed as Record<string, unknown>), status: "ok" };
+}
 
 export function epicosPathOf(logPath: string): string {
   return join(dirname(logPath), EPICOS_FILE);
+}
+
+export function readProgressoSource(recordsPath: string): unknown {
+  const path = join(dirname(recordsPath), PROGRESSO_FILE);
+  if (!existsSync(path)) return { status: "missing" };
+  let parsed: unknown;
+  try { parsed = JSON.parse(readFileSync(path, "utf8")); }
+  catch (caught) { return { status: "refused", reason: "progresso.json não leu como JSON: " + messageOf(caught) }; }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { status: "refused", reason: "progresso.json não é um objeto" };
+  }
+  return { ...(parsed as Record<string, unknown>), status: "ok" };
 }
 
 function messageOf(caught: unknown): string {
@@ -200,12 +239,16 @@ ${EPICOS_LIVE_SCRIPT}
 // entries figure.
 export function epicosPage(logPath: string): RenderedPage {
   const source = readEpicosSource(epicosPathOf(logPath));
+  source.pousos = readPousosSource(epicosPathOf(logPath));
+  source.progresso = readProgressoSource(epicosPathOf(logPath));
   // This page folds the file beside the log, not the log, so it
   // names that file as its version: a conditional poll must go
   // stale when the board is rewritten, log moved or not.
   return {
     html: renderEpicosHtml(source),
     entries: source.rows.length,
-    version: fileVersion(epicosPathOf(logPath)),
+    // Both files name the version, so a conditional poll goes stale
+    // when either the board or the landings are rewritten.
+    version: fileVersion(epicosPathOf(logPath), join(dirname(epicosPathOf(logPath)), POUSOS_FILE), join(dirname(epicosPathOf(logPath)), PROGRESSO_FILE)),
   };
 }
