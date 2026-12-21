@@ -3,6 +3,7 @@ import type { ActaConfig, ApplyMeta, DeadlineDecl, EffectDecl, ObligationDecl } 
 import { payloadMatches, validate } from "./validate.ts";
 import { Log, atomicWriteFileSync, type LogRecord, type Snapshot } from "./log.ts";
 import { FileLock, LockTimeoutError } from "./lock.ts";
+import { initialSilenceRefusal, instantProblem, parseInstant } from "./work-shape.ts";
 
 // The stamp a folded record hands its apply: the same four facts
 // the commit path fixed when the record was written.
@@ -532,7 +533,7 @@ export class Acta {
     let obligations: ObligationDecl[] | undefined;
     if (decl.obligations) {
       const declared = decl.obligations(structuredClone(payload), meta);
-      const problem = this.obligationProblem(transitionName, declared, stagedObligationNames);
+      const problem = this.obligationProblem(transitionName, declared, stagedObligationNames, meta.at);
       if (problem) return { ok: false, reason: problem };
       if (declared.length > 0) obligations = structuredClone(declared);
     }
@@ -823,7 +824,7 @@ export class Acta {
   // one session's death from another's under a reused name; an
   // obligation's name is its identity in every later reading, so
   // the log keeps it for good.
-  private obligationProblem(transitionName: string, declared: unknown, stagedObligationNames: Set<string> = new Set()): string | null {
+  private obligationProblem(transitionName: string, declared: unknown, stagedObligationNames: Set<string> = new Set(), declaredAt?: string): string | null {
     if (!Array.isArray(declared)) {
       return `transition "${transitionName}" obligations must be a list`;
     }
@@ -849,6 +850,47 @@ export class Acta {
       if (typeof o.dueAt !== "string" || Number.isNaN(Date.parse(o.dueAt))) {
         return `obligation "${o.name}" has an unparseable dueAt`;
       }
+      const dueProblem = instantProblem(`obligation "${o.name}" dueAt`, o.dueAt);
+      if (dueProblem) return dueProblem;
+      // The step fields, when an obligation carries them. A step
+      // without its task, a consequence that says to check an
+      // artifact nobody named, a start the due instant already
+      // precedes: each one is an expectation the fold would have to
+      // report as broken forever, so the commit refuses it here,
+      // where the writer can still fix the declaration.
+      if (o.task !== undefined && (typeof o.task !== "string" || o.task.trim() === "")) {
+        return `obligation "${o.name}" carries an empty task`;
+      }
+      if (o.step !== undefined && (typeof o.step !== "string" || o.step.trim() === "")) {
+        return `obligation "${o.name}" carries an empty step`;
+      }
+      if (o.step !== undefined && o.task === undefined) {
+        return `obligation "${o.name}" declares step "${o.step}" with no task; a step belongs to declared work or it is a loose deadline`;
+      }
+      if (o.startsAt !== undefined) {
+        const problem = instantProblem(`obligation "${o.name}" startsAt`, o.startsAt);
+        if (problem) return problem;
+        if (parseInstant(o.dueAt)! <= parseInstant(o.startsAt)!) {
+          return `obligation "${o.name}" falls due at or before startsAt; work cannot owe evidence before it starts`;
+        }
+      }
+      if (o.consequence !== undefined && (typeof o.consequence !== "string" || o.consequence.trim() === "")) {
+        return `obligation "${o.name}" carries an empty consequence`;
+      }
+      if (o.artifact !== undefined && (typeof o.artifact !== "string" || o.artifact.trim() === "")) {
+        return `obligation "${o.name}" carries an empty artifact`;
+      }
+      if (o.consequence === "check-artifact-first" && o.artifact === undefined) {
+        return `obligation "${o.name}" says to check the artifact first and names no artifact to check`;
+      }
+      if (
+        o.maxInitialSilenceMinutes !== undefined &&
+        (typeof o.maxInitialSilenceMinutes !== "number" ||
+          !Number.isFinite(o.maxInitialSilenceMinutes) ||
+          o.maxInitialSilenceMinutes <= 0)
+      ) {
+        return `obligation "${o.name}" declares a ceiling on initial silence that is not a positive number of minutes`;
+      }
       if (!Array.isArray(o.awaiting) || o.awaiting.length === 0) {
         return `obligation "${o.name}" awaits no deposit transition; a duty nothing can close is not an obligation`;
       }
@@ -864,6 +906,54 @@ export class Acta {
       }
       if (o.successor && (!Array.isArray(o.successor.transitions) || o.successor.transitions.length === 0)) {
         return `obligation "${o.name}" declares a successor with no transitions`;
+      }
+    }
+    // Steps are judged as the work they belong to, not one by one.
+    // Rising instants, one start, one ceiling, and the short net:
+    // when the embedder declared a ceiling on initial silence, the
+    // first step has to fall inside it, counted from startsAt when
+    // the work carries one and from this very declaration
+    // otherwise. The guard cannot judge that second basis, because
+    // a guard never sees the record's stamp, and the declaration
+    // with no startsAt is exactly the one that used to write three
+    // days and replace the watcher's net with an alibi. Without a
+    // declared ceiling nothing here changes.
+    const byTask = new Map<string, ObligationDecl[]>();
+    for (const raw of declared as ObligationDecl[]) {
+      if (raw.task === undefined) continue;
+      if (raw.step === undefined) {
+        return `obligation "${raw.name}" names task "${raw.task}" with no step; work obligations are steps, and a loose duty beside them would read as one more expectation nobody placed`;
+      }
+      byTask.set(raw.task, [...(byTask.get(raw.task) ?? []), raw]);
+    }
+    for (const [task, steps] of byTask) {
+      const stepNames = new Set<string>();
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i];
+        if (stepNames.has(step.step!)) return `work "${task}" declares step "${step.step}" twice`;
+        stepNames.add(step.step!);
+        if (i > 0 && parseInstant(step.dueAt)! <= parseInstant(steps[i - 1].dueAt)!) {
+          return `work "${task}" steps do not rise: step "${step.step}" is due at or before step "${steps[i - 1].step}", so the later expectation would swallow the earlier one`;
+        }
+        if (step.startsAt !== steps[0].startsAt) {
+          return `work "${task}" steps disagree about startsAt; one piece of work starts once`;
+        }
+        if (step.maxInitialSilenceMinutes !== steps[0].maxInitialSilenceMinutes) {
+          return `work "${task}" steps disagree about the ceiling on initial silence`;
+        }
+      }
+      const ceiling = steps[0].maxInitialSilenceMinutes;
+      if (ceiling !== undefined) {
+        const basis = steps[0].startsAt ?? declaredAt;
+        if (basis !== undefined) {
+          const silenceMs = parseInstant(steps[0].dueAt)! - parseInstant(basis)!;
+          if (silenceMs <= 0) {
+            return `work "${task}" first step "${steps[0].step}" falls due at or before ${steps[0].startsAt ? "startsAt" : "its own declaration"}; work cannot owe evidence before it starts, and work that already started declares its startsAt`;
+          }
+          if (silenceMs > ceiling * 60000) {
+            return initialSilenceRefusal(task, steps[0].step!, silenceMs, ceiling, steps[0].startsAt ? "startsAt" : "its declaration");
+          }
+        }
       }
     }
     return null;

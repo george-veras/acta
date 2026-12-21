@@ -21,9 +21,15 @@
 // at any version with --to. Read only; it never writes.
 // acta obligations: the duties transitions created in the same act
 // that created them, folded from the log alone (src/obligations.ts):
-// overdue obligations, overdue work nothing took over, and, when a
+// overdue obligations, overdue work nothing took over, declared
+// work read task by task and piece by piece, and, when a
 // replenishment spec is passed, stock below target with nobody
-// preparing. Read only. With --shadow it maps a log written before
+// preparing. The command is where the fold meets the real disk: a
+// step whose consequence says to check its artifact first gets the
+// artifact probed here, relative paths resolved against the log's
+// own directory, and --no-artifact-probe keeps the reading pure
+// over the log for a caller whose disk is not the work's disk. Read
+// only either way. With --shadow it maps a log written before
 // obligations existed, in memory only, and puts what the fold would
 // have accused beside what the watcher actually wrote
 // (src/obligations-shadow.ts). Shadow writes nothing and retires no
@@ -76,7 +82,7 @@
 //   acta inspect --config <config.ts> --log <log.jsonl> [--tail 10]
 //   acta replay  --config <config.ts> --log <log.jsonl> [--to <version>]
 //   acta backlog <log.jsonl> [--to <version>] [--now <iso>] [--json]
-//   acta obligations <log.jsonl> [--to <version>] [--now <iso>] [--json]
+//   acta obligations <log.jsonl> [--to <version>] [--now <iso>] [--json] [--no-artifact-probe]
 //                [--target N --stock-enters T1,T2 --stock-leaves T3,T4
 //                 [--stock-key front] [--preparation-kind preparation]]
 //                [--shadow [--since <iso>] [--deposit-window-minutes N]
@@ -98,9 +104,9 @@
 //   acta spawn   --config <config.ts> --log <log.jsonl> --record <record.json>
 //   acta coordinator-watch --config <config.ts> --log <log.jsonl> --context <context.json>
 
-import { resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import type { ActaConfig } from "./config.ts";
 import { Acta, type BatchUnit } from "./store.ts";
 import { Log } from "./log.ts";
@@ -124,6 +130,7 @@ import { coordinatorWatch, readContext } from "./coordinator-watch.ts";
 import { backlogLog, renderBacklogText } from "./backlog.ts";
 import { obligationsLog, renderObligationsText } from "./obligations.ts";
 import { renderShadowText, shadowLog } from "./obligations-shadow.ts";
+import { parseInstant } from "./work-shape.ts";
 
 function arg(flag: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -368,8 +375,8 @@ if (command === "obligations") {
     process.exit(2);
   }
   const now = arg("--now");
-  if (now !== undefined && Number.isNaN(Date.parse(now))) {
-    console.error(`acta obligations: --now must be an ISO instant, got ${now}`);
+  if (now !== undefined && parseInstant(now) === null) {
+    console.error(`acta obligations: --now must be an ISO instant with Z or an offset, got ${now}`);
     process.exit(2);
   }
   const number = (flag: string): number | undefined => {
@@ -412,6 +419,29 @@ if (command === "obligations") {
     process.exit(2);
   }
   const reading = obligationsLog(target, {
+    // The disk probe the pure fold will not assume. An artifact that
+    // stands turns an overdue step into finished work nobody
+    // deposited, and its own stamp travels as evidence beside the
+    // finding, never as a finishedAt nobody wrote.
+    ...(process.argv.includes("--no-artifact-probe")
+      ? {}
+      : {
+          artifactProbe: (artifact: string) => {
+            const path = isAbsolute(artifact) ? artifact : resolve(dirname(resolve(target)), artifact);
+            try {
+              const stat = statSync(path);
+              return { artifact, exists: true, at: stat.mtime.toISOString() };
+            } catch (caught) {
+              const code = (caught as { code?: string }).code;
+              return {
+                artifact,
+                exists: false,
+                at: null,
+                ...(code && code !== "ENOENT" ? { detail: `the probe met ${code} at ${path}` } : {}),
+              };
+            }
+          },
+        }),
     toVersion,
     asOf: now ?? (toVersion === undefined ? new Date().toISOString() : undefined),
     ...(targetDepth !== undefined

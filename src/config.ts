@@ -115,6 +115,27 @@ export interface ObligationDecl {
     matchPayload?: Record<string, unknown>;
   };
   detail?: string;
+  // The step fields (src/work-shape.ts). Work declared with steps
+  // returns one obligation per step, and these are what keep a step
+  // from reading as a loose deadline: the task it belongs to, its
+  // own name inside that task, when the work starts, and what
+  // should happen when the step does not come. startsAt is what
+  // lets a reading before the work's hour say "not started, and
+  // that was the plan" instead of accusing a silence the
+  // declaration itself scheduled. A consequence of
+  // "check-artifact-first" names its artifact, because asking a
+  // seat why it produced nothing, while its finished artifact sits
+  // on disk undeposited, is the accusation this field exists to
+  // prevent. maxInitialSilenceMinutes is the embedder's short net
+  // when it declares one, and the commit path holds the first step
+  // to it, so a deadline three days out cannot quietly replace the
+  // expectation of first evidence.
+  task?: string;
+  step?: string;
+  startsAt?: string;
+  consequence?: string;
+  artifact?: string;
+  maxInitialSilenceMinutes?: number;
 }
 
 export interface SeatDecl {

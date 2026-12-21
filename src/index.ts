@@ -59,7 +59,26 @@ export {
   type ObligationFindingCode,
   type ReplenishmentSpec,
   type ReplenishmentReading,
+  type ArtifactProbe,
+  type ArtifactReading,
+  type WorkState,
+  type WorkPieceState,
+  type WorkSilence,
 } from "./obligations.ts";
+export {
+  parseInstant,
+  instantProblem,
+  workDeclarationProblem,
+  workObligations,
+  workPieceProblem,
+  workDepositProblem,
+  type WorkDeclaration,
+  type WorkStep,
+  type WorkShapeOptions,
+  type WorkPieceAct,
+  type WorkDeposit,
+  type FinishedAtProvenance,
+} from "./work-shape.ts";
 export {
   shadowObligations,
   shadowLog,
