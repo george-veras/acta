@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import type { ActaConfig, ApplyMeta, DeadlineDecl, EffectDecl } from "./config.ts";
-import { validate } from "./validate.ts";
+import type { ActaConfig, ApplyMeta, DeadlineDecl, EffectDecl, ObligationDecl } from "./config.ts";
+import { payloadMatches, validate } from "./validate.ts";
 import { Log, atomicWriteFileSync, type LogRecord, type Snapshot } from "./log.ts";
 import { FileLock, LockTimeoutError } from "./lock.ts";
+import { initialSilenceRefusal, instantProblem, parseInstant } from "./work-shape.ts";
 
 // The stamp a folded record hands its apply: the same four facts
 // the commit path fixed when the record was written.
@@ -121,19 +122,6 @@ interface DeadlineRecord extends DeadlineDecl {
   resolvedAtVersion?: number;
 }
 
-// Shallow payload matching for deadline satisfaction: every key of
-// the declared subset must be present in the record's payload with a
-// deeply equal value. No subset declared means any commit of the
-// awaited transition satisfies.
-function payloadMatches(payload: unknown, subset?: Record<string, unknown>): boolean {
-  if (!subset) return true;
-  if (typeof payload !== "object" || payload === null) return false;
-  const record = payload as Record<string, unknown>;
-  return Object.entries(subset).every(
-    ([key, value]) => JSON.stringify(record[key]) === JSON.stringify(value),
-  );
-}
-
 interface EffectRunRecord {
   status: "done" | "failed";
   at: string;
@@ -174,6 +162,7 @@ export class Acta {
   private lockDepth: number;
   private logSize: number | null;
   private dlStamp: string | null;
+  private obligationNames: Set<string>;
 
   constructor(config: ActaConfig, options: ActaOptions = {}) {
     this.config = config;
@@ -204,6 +193,7 @@ export class Acta {
     this.lockDepth = 0;
     this.logSize = null;
     this.dlStamp = null;
+    this.obligationNames = new Set();
     // Boot is a critical section: the log and both sidecar books are
     // read under the store lock, so the snapshot this instance folds
     // is one no other writer is halfway through replacing. The lock
@@ -234,6 +224,7 @@ export class Acta {
           // deadline satisfied before a restart is still satisfied
           // after it, with no bookkeeping to trust.
           for (const record of existing) this.markSatisfied(record);
+          for (const record of existing) this.noteObligations(record);
         }
       }
     });
@@ -315,6 +306,7 @@ export class Acta {
       this.version = record.version;
       this.seq = record.seq;
       this.markSatisfied(record);
+      this.noteObligations(record);
       this.scheduleEffects(record);
     }
   }
@@ -457,6 +449,7 @@ export class Acta {
     this.state = staged;
     this.version = outcome.record.version;
     this.seq = outcome.record.seq;
+    this.noteObligations(outcome.record);
     this.markSatisfied(outcome.record);
     this.scheduleEffects(outcome.record);
     return { ok: true, version: this.version, record: outcome.record };
@@ -477,6 +470,7 @@ export class Acta {
     payload: unknown,
     baseVersion?: number,
     token?: string,
+    stagedObligationNames: Set<string> = new Set(),
   ): ProposeResult {
     const decl = this.config.transitions[transitionName];
     if (!decl) return { ok: false, reason: `unknown transition "${transitionName}"` };
@@ -533,6 +527,19 @@ export class Acta {
       at: this.now().toISOString(),
       seat,
     };
+    // The obligations this transition creates are judged before
+    // apply runs, and a bad one refuses the whole transition. The
+    // state never holds the cause without the duty: red checks with
+    // nobody named to repair them cannot be written at all, which
+    // is a different thing from writing them and hoping a watcher
+    // notices the empty chair later.
+    let obligations: ObligationDecl[] | undefined;
+    if (decl.obligations) {
+      const declared = decl.obligations(structuredClone(payload), meta);
+      const problem = this.obligationProblem(transitionName, declared, stagedObligationNames, meta.at);
+      if (problem) return { ok: false, reason: problem };
+      if (declared.length > 0) obligations = structuredClone(declared);
+    }
     const next = decl.apply(structuredClone(current), structuredClone(payload), meta);
     const sliceCheck = validate(next, this.config.slices[decl.slice].schema, `slice "${decl.slice}"`);
     if (!sliceCheck.ok) {
@@ -541,6 +548,14 @@ export class Acta {
         reason: `transition "${transitionName}" produced an invalid slice: ${sliceCheck.errors.join("; ")}`,
       };
     }
+    // Names staged earlier in this unit count as taken, even
+    // though nothing has appended yet: a batch that declared the
+    // same obligation twice would otherwise write two records
+    // claiming one identity, and the fold would have to guess
+    // which duty the name means. A refused unit discards the set
+    // with its staging, so no name is burned by work that never
+    // landed.
+    for (const obligation of obligations ?? []) stagedObligationNames.add(obligation.name);
     const record: LogRecord = {
       seq: meta.seq,
       version: meta.version,
@@ -550,6 +565,7 @@ export class Acta {
       slice: decl.slice,
       payload: structuredClone(payload),
       baseVersion: version,
+      ...(obligations ? { obligations } : {}),
     };
     staged[decl.slice] = next;
     return { ok: true, version: record.version, record };
@@ -711,6 +727,7 @@ export class Acta {
     let version = this.version;
     let seq = this.seq;
     const records: LogRecord[] = [];
+    const stagedObligationNames = new Set<string>();
     for (const [index, item] of unit.transitions.entries()) {
       let outcome: ProposeResult;
       try {
@@ -723,6 +740,7 @@ export class Acta {
           item.payload,
           item.baseVersion,
           item.token,
+          stagedObligationNames,
         );
       } catch (caught) {
         // A guard or apply that throws refuses its unit as data,
@@ -769,6 +787,7 @@ export class Acta {
     this.state = staged;
     this.version = version;
     this.seq = seq;
+    for (const record of records) this.noteObligations(record);
     try {
       for (const record of records) this.markSatisfied(record);
     } catch (caught) {
@@ -790,6 +809,157 @@ export class Acta {
     }
     for (const record of records) this.scheduleEffects(record);
     return { id, ok: true, deadlines: registered, records };
+  }
+
+  private noteObligations(record: LogRecord): void {
+    for (const obligation of record.obligations ?? []) {
+      if (typeof obligation?.name === "string") this.obligationNames.add(obligation.name);
+    }
+  }
+
+  // Why a transition's obligations cannot stand, or null when they
+  // can. Every check here is a state the fold would otherwise have
+  // to report forever: a duty with no seat, a seat nobody declared,
+  // a due instant no clock can read, a deposit transition that does
+  // not exist, and a name already used. Names stay unique across
+  // the whole log on purpose. Deadline names get freed on
+  // resolution and the discharge guard then needs stamps to tell
+  // one session's death from another's under a reused name; an
+  // obligation's name is its identity in every later reading, so
+  // the log keeps it for good.
+  private obligationProblem(transitionName: string, declared: unknown, stagedObligationNames: Set<string> = new Set(), declaredAt?: string): string | null {
+    if (!Array.isArray(declared)) {
+      return `transition "${transitionName}" obligations must be a list`;
+    }
+    const inThisRecord = new Set<string>();
+    for (const raw of declared) {
+      const o = raw as Partial<ObligationDecl> | null;
+      if (typeof o !== "object" || o === null) {
+        return `transition "${transitionName}" declares an obligation that is not an object`;
+      }
+      if (typeof o.name !== "string" || o.name.trim() === "") {
+        return `transition "${transitionName}" declares an obligation with no name`;
+      }
+      if (this.obligationNames.has(o.name) || stagedObligationNames.has(o.name) || inThisRecord.has(o.name)) {
+        return `obligation "${o.name}" already stands in the log; a name is an obligation's identity and the log does not reuse it`;
+      }
+      inThisRecord.add(o.name);
+      if (typeof o.seat !== "string" || o.seat.trim() === "") {
+        return `obligation "${o.name}" has no seat; work that belongs to nobody cannot be written, so name the seat that owes it`;
+      }
+      if (!(o.seat in this.config.seats)) {
+        return `obligation "${o.name}" names seat "${o.seat}", which the configuration does not declare`;
+      }
+      if (typeof o.dueAt !== "string" || Number.isNaN(Date.parse(o.dueAt))) {
+        return `obligation "${o.name}" has an unparseable dueAt`;
+      }
+      const dueProblem = instantProblem(`obligation "${o.name}" dueAt`, o.dueAt);
+      if (dueProblem) return dueProblem;
+      // The step fields, when an obligation carries them. A step
+      // without its task, a consequence that says to check an
+      // artifact nobody named, a start the due instant already
+      // precedes: each one is an expectation the fold would have to
+      // report as broken forever, so the commit refuses it here,
+      // where the writer can still fix the declaration.
+      if (o.task !== undefined && (typeof o.task !== "string" || o.task.trim() === "")) {
+        return `obligation "${o.name}" carries an empty task`;
+      }
+      if (o.step !== undefined && (typeof o.step !== "string" || o.step.trim() === "")) {
+        return `obligation "${o.name}" carries an empty step`;
+      }
+      if (o.step !== undefined && o.task === undefined) {
+        return `obligation "${o.name}" declares step "${o.step}" with no task; a step belongs to declared work or it is a loose deadline`;
+      }
+      if (o.startsAt !== undefined) {
+        const problem = instantProblem(`obligation "${o.name}" startsAt`, o.startsAt);
+        if (problem) return problem;
+        if (parseInstant(o.dueAt)! <= parseInstant(o.startsAt)!) {
+          return `obligation "${o.name}" falls due at or before startsAt; work cannot owe evidence before it starts`;
+        }
+      }
+      if (o.consequence !== undefined && (typeof o.consequence !== "string" || o.consequence.trim() === "")) {
+        return `obligation "${o.name}" carries an empty consequence`;
+      }
+      if (o.artifact !== undefined && (typeof o.artifact !== "string" || o.artifact.trim() === "")) {
+        return `obligation "${o.name}" carries an empty artifact`;
+      }
+      if (o.consequence === "check-artifact-first" && o.artifact === undefined) {
+        return `obligation "${o.name}" says to check the artifact first and names no artifact to check`;
+      }
+      if (
+        o.maxInitialSilenceMinutes !== undefined &&
+        (typeof o.maxInitialSilenceMinutes !== "number" ||
+          !Number.isFinite(o.maxInitialSilenceMinutes) ||
+          o.maxInitialSilenceMinutes <= 0)
+      ) {
+        return `obligation "${o.name}" declares a ceiling on initial silence that is not a positive number of minutes`;
+      }
+      if (!Array.isArray(o.awaiting) || o.awaiting.length === 0) {
+        return `obligation "${o.name}" awaits no deposit transition; a duty nothing can close is not an obligation`;
+      }
+      for (const transition of o.awaiting) {
+        if (!(transition in this.config.transitions)) {
+          return `obligation "${o.name}" awaits undeclared transition "${transition}"`;
+        }
+      }
+      for (const transition of o.successor?.transitions ?? []) {
+        if (!(transition in this.config.transitions)) {
+          return `obligation "${o.name}" names undeclared successor transition "${transition}"`;
+        }
+      }
+      if (o.successor && (!Array.isArray(o.successor.transitions) || o.successor.transitions.length === 0)) {
+        return `obligation "${o.name}" declares a successor with no transitions`;
+      }
+    }
+    // Steps are judged as the work they belong to, not one by one.
+    // Rising instants, one start, one ceiling, and the short net:
+    // when the embedder declared a ceiling on initial silence, the
+    // first step has to fall inside it, counted from startsAt when
+    // the work carries one and from this very declaration
+    // otherwise. The guard cannot judge that second basis, because
+    // a guard never sees the record's stamp, and the declaration
+    // with no startsAt is exactly the one that used to write three
+    // days and replace the watcher's net with an alibi. Without a
+    // declared ceiling nothing here changes.
+    const byTask = new Map<string, ObligationDecl[]>();
+    for (const raw of declared as ObligationDecl[]) {
+      if (raw.task === undefined) continue;
+      if (raw.step === undefined) {
+        return `obligation "${raw.name}" names task "${raw.task}" with no step; work obligations are steps, and a loose duty beside them would read as one more expectation nobody placed`;
+      }
+      byTask.set(raw.task, [...(byTask.get(raw.task) ?? []), raw]);
+    }
+    for (const [task, steps] of byTask) {
+      const stepNames = new Set<string>();
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i];
+        if (stepNames.has(step.step!)) return `work "${task}" declares step "${step.step}" twice`;
+        stepNames.add(step.step!);
+        if (i > 0 && parseInstant(step.dueAt)! <= parseInstant(steps[i - 1].dueAt)!) {
+          return `work "${task}" steps do not rise: step "${step.step}" is due at or before step "${steps[i - 1].step}", so the later expectation would swallow the earlier one`;
+        }
+        if (step.startsAt !== steps[0].startsAt) {
+          return `work "${task}" steps disagree about startsAt; one piece of work starts once`;
+        }
+        if (step.maxInitialSilenceMinutes !== steps[0].maxInitialSilenceMinutes) {
+          return `work "${task}" steps disagree about the ceiling on initial silence`;
+        }
+      }
+      const ceiling = steps[0].maxInitialSilenceMinutes;
+      if (ceiling !== undefined) {
+        const basis = steps[0].startsAt ?? declaredAt;
+        if (basis !== undefined) {
+          const silenceMs = parseInstant(steps[0].dueAt)! - parseInstant(basis)!;
+          if (silenceMs <= 0) {
+            return `work "${task}" first step "${steps[0].step}" falls due at or before ${steps[0].startsAt ? "startsAt" : "its own declaration"}; work cannot owe evidence before it starts, and work that already started declares its startsAt`;
+          }
+          if (silenceMs > ceiling * 60000) {
+            return initialSilenceRefusal(task, steps[0].step!, silenceMs, ceiling, steps[0].startsAt ? "startsAt" : "its declaration");
+          }
+        }
+      }
+    }
+    return null;
   }
 
   // Register a deadline against the current version. Refusals come

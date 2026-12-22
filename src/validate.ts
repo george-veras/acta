@@ -101,3 +101,18 @@ export function validate(value: unknown, schema: Schema, path = "$"): Validation
 
   return { ok: errors.length === 0, errors };
 }
+
+// Shallow payload matching, shared by deadline satisfaction and
+// obligation deposits: every key of the declared subset must be
+// present in the record's payload with a deeply equal value. No
+// subset declared means any commit of the awaited transition
+// counts. One copy, because two rules that almost agree about
+// what closes a duty are worse than either rule alone.
+export function payloadMatches(payload: unknown, subset?: Record<string, unknown>): boolean {
+  if (!subset) return true;
+  if (typeof payload !== "object" || payload === null) return false;
+  const record = payload as Record<string, unknown>;
+  return Object.entries(subset).every(
+    ([key, value]) => JSON.stringify(record[key]) === JSON.stringify(value),
+  );
+}

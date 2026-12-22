@@ -72,6 +72,83 @@ export interface TransitionDecl {
   input: Schema;
   guard?: Guard;
   apply: Apply;
+  // The obligations this transition creates, declared in the same
+  // act that creates them (see ObligationDecl below). The function
+  // reads the payload and the record's own stamp, so a due instant
+  // can be relative to the commit, and it may return no obligation
+  // for a payload that owes none (green checks owe no repair). What
+  // it may not return is an obligation without a seat, a seat the
+  // configuration does not declare, an unreadable due instant, or
+  // a deposit transition nobody declared: the commit refuses the
+  // whole transition, as data, so the state can never hold a red
+  // check whose repair belongs to nobody.
+  obligations?: (payload: unknown, meta: ApplyMeta) => ObligationDecl[];
+}
+
+// An obligation: work a transition creates for a named seat, due at
+// a named instant, closed by a deposit. It stands on the log record
+// of the transition that created it, not in a sidecar book and not
+// in a registration somebody must remember to make after the act.
+// That placement is the whole point. A deadline registered beside
+// the act can be forgotten, can be registered for a session that
+// never got born, and lives in a copy that ages on its own clock;
+// an obligation on the record commits or refuses with its cause,
+// and every reader of the log alone can derive it forever.
+//
+// The seat is mandatory and must be a declared seat. The seat owns
+// the work; it does not have to be the seat allowed to write the
+// deposit, because real operations record deposits through a
+// coordinator seat for work an agent seat owed. The deposit is the
+// awaiting transitions narrowed by matchPayload, the same subset
+// rule deadlines already use: one front's deposit does not close
+// another front's obligation. The optional successor names what a
+// replacement looks like in the log (a new session for the same
+// front, say), so the fold can tell work that died and was taken
+// over from work that died and was simply dropped. A successor
+// does not close the obligation. The work was still owed, and the
+// successor carries an obligation of its own.
+//
+// Nothing here writes an expiry. An obligation past its due instant
+// without its deposit is a finding in the fold (src/obligations.ts)
+// by construction, at any instant anyone reads, with no cadence to
+// run and no watcher to arm. The standing deadline machinery keeps
+// its own job, writing expiry transitions for operations that want
+// the absence as a record; obligations make the absence visible
+// whether or not anyone wrote it down.
+export interface ObligationDecl {
+  name: string;
+  seat: string;
+  dueAt: string;
+  kind?: string;
+  subject?: string;
+  awaiting: string[];
+  matchPayload?: Record<string, unknown>;
+  successor?: {
+    transitions: string[];
+    matchPayload?: Record<string, unknown>;
+  };
+  detail?: string;
+  // The step fields (src/work-shape.ts). Work declared with steps
+  // returns one obligation per step, and these are what keep a step
+  // from reading as a loose deadline: the task it belongs to, its
+  // own name inside that task, when the work starts, and what
+  // should happen when the step does not come. startsAt is what
+  // lets a reading before the work's hour say "not started, and
+  // that was the plan" instead of accusing a silence the
+  // declaration itself scheduled. A consequence of
+  // "check-artifact-first" names its artifact, because asking a
+  // seat why it produced nothing, while its finished artifact sits
+  // on disk undeposited, is the accusation this field exists to
+  // prevent. maxInitialSilenceMinutes is the embedder's short net
+  // when it declares one, and the commit path holds the first step
+  // to it, so a deadline three days out cannot quietly replace the
+  // expectation of first evidence.
+  task?: string;
+  step?: string;
+  startsAt?: string;
+  consequence?: string;
+  artifact?: string;
+  maxInitialSilenceMinutes?: number;
 }
 
 export interface SeatDecl {
