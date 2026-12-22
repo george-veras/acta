@@ -406,9 +406,27 @@ export function gatesProblem(wait: string, gates?: WaitGate[]): string | null {
     return `wait "${wait}" carries an empty gates list; a wait with no gates omits the field, because an empty list would read as every gate already open`;
   }
   const seen = new Set<string>();
+  const seenConditions = new Map<string, string>();
   for (const g of gates) {
     if (seen.has(g.id)) return `wait "${wait}" declares gate "${g.id}" twice; a repeated gate would count one fact as two openings`;
     seen.add(g.id);
+    // The same condition under a second id is the same defect
+    // with a new name (fix G-C, staging of 2026-12-22): two
+    // log-fact gates with the same transition and the same match
+    // open on the same single fact, so the gate count stops
+    // corresponding to distinct facts and "last of five" can be
+    // one fact counted twice. The condition is compared in
+    // canonical form, match keys sorted, so field order in the
+    // declaration does not hide a duplicate.
+    if (g.condition?.kind === "log-fact") {
+      const match = g.condition.match ?? {};
+      const canonical = `${g.condition.transition ?? ""}|${JSON.stringify(Object.keys(match).sort().map((k) => [k, match[k]]))}`;
+      const first = seenConditions.get(canonical);
+      if (first) {
+        return `wait "${wait}" declares gates "${first}" and "${g.id}" with the same log-fact condition (transition "${g.condition.transition}", match ${JSON.stringify(match)}); one fact would count as two openings, so the duplicate condition is refused under any id`;
+      }
+      seenConditions.set(canonical, g.id);
+    }
     if (!g.owner?.trim()) return `gate "${g.id}" of wait "${wait}" names no owner`;
     if (g.opened) return `gate "${g.id}" of wait "${wait}" is declared already opened; an opening is a fact in the log, never a claim in the declaration`;
     const c = g.condition;
@@ -683,6 +701,15 @@ export function readExpectedMechanism(
   const found = observed.find((o) => o.name === expected.name);
   if (!found) {
     return { ...base, status: "missing", detail: `mechanism "${expected.name}" is not in the observed list; the wait expects a run nobody has scheduled` };
+  }
+  // The observed hour is judged by the same zoned-instant rule
+  // as the expected one (fix D-D, staging of 2026-12-22). It used
+  // to enter a bare Date.parse, so an hour without a zone read in
+  // the reader's own timezone and could come out "as-expected":
+  // an unreadable hour wearing the face of proof, or named
+  // "rescheduled" when it was never readable at all.
+  if (found.nextRunAt !== undefined && !zonedInstant(found.nextRunAt)) {
+    return { ...base, status: "unreadable-instant", observedNextRunAt: found.nextRunAt, detail: `mechanism "${expected.name}" was observed next running at "${found.nextRunAt}", which is not an instant with a zone, so no hour can be read from it` };
   }
   if (found.enabled === false) {
     return { ...base, status: "disabled", ...(found.nextRunAt ? { observedNextRunAt: found.nextRunAt } : {}), detail: `mechanism "${expected.name}" stands disabled; the expected run at ${expected.nextRunAt} will not happen` };

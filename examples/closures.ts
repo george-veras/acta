@@ -122,6 +122,83 @@ function stringFields(payload: Rec): Record<string, string> {
   return fields;
 }
 
+// Names are compared normalized, never as typed (fix G-B,
+// staging of 2026-12-22). The guard against a session certifying
+// its own silence compared adjudicator and worker with exact
+// string equality, so "S1" and " s1" both adjudicated worker
+// "s1". Trim and case are presentation, not identity: two names
+// that differ only by them are the same name to every guard here.
+export function normalizedName(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+export function sameName(a: unknown, b: unknown): boolean {
+  const na = normalizedName(a);
+  return na !== "" && na === normalizedName(b);
+}
+
+// The newest instant this slice itself knows, read from the
+// facts and the records (declaredAt, missedAt, depositedAt,
+// dischargedAt, verdict and adjudication instants, wait stamps).
+// A guard is pure over the log: the commit context it receives
+// (src/config.ts GuardContext) carries seat, transition, version
+// and state, but no commit instant, so the slice is the newest
+// clock a guard can honestly read. An instant read from an
+// outside source (a launcher exit record, a verdict on disk) is
+// legitimately later than everything already in the slice,
+// because the act that read it is the act proposing now; the
+// founding cases prove the gap is real (the 2954 session ended
+// three days after the last instant its slice knew, the 192
+// verdict fifteen minutes after). So the future refusal below
+// fires only past a named tolerance: an instant further ahead
+// than this cannot be a late reading of a real event, it is a
+// date nobody has lived yet. The exact check belongs to the day
+// GuardContext carries the commit instant; until then the
+// tolerance is the honest form of the rule, stated here instead
+// of hidden in a comparison.
+export const FUTURE_INSTANT_TOLERANCE_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function latestKnownMs(work: ClosuresWork): number {
+  let max = Number.NEGATIVE_INFINITY;
+  const consider = (v: unknown) => {
+    if (typeof v !== "string") return;
+    const ms = Date.parse(v);
+    if (!Number.isNaN(ms) && ms > max) max = ms;
+  };
+  for (const f of work.facts ?? []) consider(f.at);
+  for (const r of work.records ?? []) {
+    consider(r.declaredAt);
+    consider(r.missedAt);
+    consider(r.depositedAt);
+    consider(r.dischargedAt);
+    if (r.verification) {
+      consider(r.verification.verdictAt);
+      consider(r.verification.recordedAt);
+    }
+    if (r.adjudication) consider(r.adjudication.at);
+    if (r.partial) consider(r.partial.at);
+  }
+  for (const w of [...(work.waits?.open ?? []), ...(work.waits?.resolved ?? [])]) {
+    consider((w as Rec).declaredAt);
+    consider((w as Rec).resolvedAt);
+  }
+  return max;
+}
+
+// Refuses an instant that stands further into the future than
+// the tolerance past the newest instant the slice knows. Returns
+// the reason, or null when the instant is admissible.
+export function futureInstantProblem(work: ClosuresWork, label: string, value: string): string | null {
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) return null; // the zoned-instant check names this case
+  const latest = latestKnownMs(work);
+  if (!Number.isFinite(latest)) return null;
+  if (ms - latest > FUTURE_INSTANT_TOLERANCE_MS) {
+    return `${label} at "${value}", which stands more than ${FUTURE_INSTANT_TOLERANCE_MS / (24 * 60 * 60 * 1000)} days past the newest instant this log knows (${new Date(latest).toISOString()}); an event that has not happened yet proves nothing about work that already stood`;
+  }
+  return null;
+}
+
 // Every fact-writing apply ends here: the fact joins the list the
 // guards cite by seq, and the waits fold reads it in the same act,
 // so no hand has to remember a wait whose landing already came.
@@ -307,8 +384,8 @@ export function guardWorkAdjudicated(slice: unknown, payload: unknown, context?:
     return `task "${p.task}" does not stand declared (it stands ${found.status}); an adjudication closes open work, it never rewrites a closure that already stands`;
   }
   if (!p.adjudicator?.trim()) return `task "${p.task}" names no adjudicator`;
-  if (p.adjudicator === found.worker) {
-    return `task "${p.task}" is adjudicated by "${p.adjudicator}", the very session that owed the deposit; a session cannot certify its own silence`;
+  if (sameName(p.adjudicator, found.worker)) {
+    return `task "${p.task}" is adjudicated by "${p.adjudicator}", the very session that owed the deposit; a session cannot certify its own silence, and case or spaces around the name do not make it another hand`;
   }
   // Terminal evidence first, because it is the refusal that
   // keeps living work open.
@@ -332,6 +409,20 @@ export function guardWorkAdjudicated(slice: unknown, payload: unknown, context?:
     if (!t.source?.trim()) {
       return `task "${p.task}" says its session ended and names no source the end was read from; the coordinator's sentence alone is not terminal evidence`;
     }
+    // The end of a session is a record with a shape, not a story
+    // (fix G-A, staging of 2026-12-22). The exit record carries a
+    // numeric exit code; a claim without one names no record that
+    // could be opened and checked. And the end stands in time:
+    // never before the work was declared, and never further into
+    // the future than the tolerance past what this log knows.
+    if (typeof t.exitCode !== "number" || !Number.isFinite(t.exitCode)) {
+      return `task "${p.task}" says its session ended and cites no numeric exit code; an end with no exit code names no exit record, and a story is not terminal evidence`;
+    }
+    if (typeof found.declaredAt === "string" && Date.parse(t.at) < Date.parse(found.declaredAt)) {
+      return `task "${p.task}" says its session ended at "${t.at}", before the work was declared at ${found.declaredAt}; a session cannot end before its work exists`;
+    }
+    const future = futureInstantProblem(work, `task "${p.task}" says its session ended`, t.at);
+    if (future) return future;
   } else {
     return `task "${p.task}" carries no terminal evidence; slow work that is still alive must not close, however good the story is`;
   }
@@ -350,6 +441,16 @@ export function guardWorkAdjudicated(slice: unknown, payload: unknown, context?:
     }
     if (fact.transition !== wanted) {
       return `task "${p.task}" cites seq ${e.seq} as ${e.kind}, and that record is a ${fact.transition}; the anchor must be the fact it claims to be`;
+    }
+    // A landing that names its own task in fields speaks for that
+    // task (fix D-C, staging of 2026-12-22). The guard does not
+    // demand the field: the founding landings carry no task in
+    // fields, or carry their own, and both stay admissible. But a
+    // fact that names another task is that task's landing, and
+    // the first hand to cite it must not take it away from its
+    // owner.
+    if (e.kind === "landed-in-log" && fact.fields?.task && fact.fields.task !== p.task) {
+      return `task "${p.task}" cites the landing at seq ${e.seq}, and that landing names task "${fact.fields.task}" in its own fields; a landing that names its task belongs to the task it names`;
     }
     if (typeof found.declaredSeq === "number" && e.seq <= found.declaredSeq) {
       return `task "${p.task}" cites evidence at seq ${e.seq}, before it was declared at seq ${found.declaredSeq}; work that already stood cannot be this task's ending`;
@@ -648,7 +749,19 @@ export const closuresConfig = defineActa({
         if (!found) return `task "${p.task}" was never declared`;
         if (found.status !== "declared") return `task "${p.task}" does not stand declared (it stands ${found.status})`;
         if (!zonedInstant(p.verdictAt)) return `the verdict on "${p.task}" was delivered at "${p.verdictAt}", which is not an instant with a zone`;
-        if (p.verifier === found.worker) return `task "${p.task}" was verified by its own worker; a verdict needs another hand`;
+        if (sameName(p.verifier, found.worker)) return `task "${p.task}" was verified by its own worker; a verdict needs another hand, and case or spaces around the name do not make it one`;
+        // The verdict stands in time like any other proof (fix of
+        // the future verdictAt the house staging proved, same
+        // family as G-A): never before the work was declared, and
+        // never further into the future than the tolerance past
+        // what this log knows. A verdict dated 2999 would hold the
+        // task against every miss citing an event that has not
+        // happened.
+        if (typeof found.declaredAt === "string" && Date.parse(p.verdictAt) < Date.parse(found.declaredAt)) {
+          return `the verdict on "${p.task}" was delivered at "${p.verdictAt}", before the work was declared at ${found.declaredAt}; a verdict cannot precede the work it judges`;
+        }
+        const future = futureInstantProblem(slice as ClosuresWork, `the verdict on "${p.task}" was delivered`, p.verdictAt);
+        if (future) return future;
         return true;
       },
       apply: (slice: unknown, payload: unknown, meta: ApplyMeta) => {
