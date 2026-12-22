@@ -844,3 +844,203 @@ test("the neighbourhood an author's proof can hold: an empty log, the same stamp
   assert.equal(reading.work[0].durationMs, null);
   assert.equal(reading.work[0].late, true);
 });
+
+// The repairs of 2026-12-22, staged by another hand against head
+// 9c1fcb0: a bureaucracy act closing a work step (A1b), an artifact
+// older than the work converting an overdue step (A2), settled
+// pieces past the declared total passing in silence (A3), and a
+// deposit finishing the work before its declared start (A4).
+
+test("repair A1b: a work step awaiting a bureaucracy transition is not satisfied by that bureaucracy, and a real piece act still satisfies its step", async () => {
+  const h = house("2026-12-21T08:00:00.000Z");
+  await h.write("coordinator", "workDeclared", {
+    task: "paper-signal",
+    seat: "builder",
+    piecesTotal: 1,
+    steps: [
+      { step: "sinal", dueAt: "2026-12-21T09:00:00.000Z", awaiting: ["deadlineRescheduled"] },
+      { step: "deposito", dueAt: "2026-12-24T08:00:00.000Z", awaiting: ["workDeposited"] },
+    ],
+  });
+  h.at("2026-12-21T08:30:00.000Z");
+  await h.write("coordinator", "deadlineRescheduled", {
+    task: "paper-signal",
+    dueAt: "2026-12-25T08:00:00.000Z",
+    reason: "adiar",
+  });
+  const folded = h.fold("2026-12-21T12:00:00.000Z");
+  const step = folded.obligations.find((o) => o.task === "paper-signal" && o.step === "sinal");
+  assert.equal(step?.status, "overdue");
+  assert.ok(codes(folded.findings).includes("obligation-overdue"));
+  assert.equal(folded.work.find((w) => w.task === "paper-signal")?.lastProgress, null);
+
+  // The neighbouring case that keeps passing: a piece act
+  // satisfies the step that awaits it.
+  await h.write("coordinator", "workDeclared", {
+    task: "real-signal",
+    seat: "builder",
+    piecesTotal: 1,
+    pieces: ["a"],
+    steps: [
+      { step: "sinal", dueAt: "2026-12-21T09:00:00.000Z", awaiting: ["workPieceDeposited"] },
+      { step: "deposito", dueAt: "2026-12-24T08:00:00.000Z", awaiting: ["workDeposited"] },
+    ],
+  });
+  await h.write("builder", "workPieceDeposited", { task: "real-signal", piece: "a", pieceOutcome: "deposited" });
+  const closed = h.fold("2026-12-21T12:00:00.000Z");
+  assert.equal(
+    closed.obligations.find((o) => o.task === "real-signal" && o.step === "sinal")?.status,
+    "deposited",
+  );
+});
+
+test("repair A2: an artifact stamped before the work began does not convert the overdue step, and a stamp from the work's own span still does", async () => {
+  const h = house("2026-12-21T08:00:00.000Z");
+  await h.write("coordinator", "workDeclared", {
+    task: "old-artifact",
+    seat: "builder",
+    startsAt: "2026-12-21T08:00:00.000Z",
+    piecesTotal: 1,
+    steps: [
+      {
+        step: "sinal",
+        dueAt: "2026-12-21T09:00:00.000Z",
+        awaiting: ["workPieceDeposited"],
+        consequence: "check-artifact-first",
+        artifact: "saida.md",
+      },
+      { step: "deposito", dueAt: "2026-12-24T08:00:00.000Z", awaiting: ["workDeposited"] },
+    ],
+  });
+  // No startsAt on this one: the declaration's own instant is the
+  // start the artifact is judged against.
+  await h.write("coordinator", "workDeclared", {
+    task: "old-artifact-no-start",
+    seat: "builder",
+    piecesTotal: 1,
+    steps: [
+      {
+        step: "sinal",
+        dueAt: "2026-12-21T09:00:00.000Z",
+        awaiting: ["workPieceDeposited"],
+        consequence: "check-artifact-first",
+        artifact: "velho.md",
+      },
+      { step: "deposito", dueAt: "2026-12-24T08:00:00.000Z", awaiting: ["workDeposited"] },
+    ],
+  });
+  const asOf = "2026-12-21T12:00:00.000Z";
+  const stale = foldObligations("log.jsonl", h.records, {
+    asOf,
+    artifactProbe: (artifact) => ({ artifact, exists: true, at: "2026-12-01T00:00:00.000Z" }),
+  });
+  for (const task of ["old-artifact", "old-artifact-no-start"]) {
+    const step = stale.obligations.find((o) => o.task === task && o.step === "sinal");
+    assert.equal(step?.status, "overdue", task);
+    assert.equal(stale.work.find((w) => w.task === task)?.status, "overdue", task);
+  }
+  const staleFindings = stale.findings.filter((f) => f.code === "obligation-overdue");
+  assert.equal(staleFindings.length, 2);
+  assert.match(staleFindings[0].detail, /saida\.md already existed before the work began, stamped 2026-12-01T00:00:00\.000Z/);
+  assert.match(staleFindings[1].detail, /velho\.md already existed before the work began/);
+  assert.ok(!codes(stale.findings).includes("finished-without-deposit"));
+
+  // The neighbouring case that keeps passing: a stamp inside the
+  // work's own span converts the step the way it always did.
+  const fresh = foldObligations("log.jsonl", h.records, {
+    asOf,
+    artifactProbe: (artifact) => ({ artifact, exists: true, at: "2026-12-21T10:00:00.000Z" }),
+  });
+  assert.equal(
+    fresh.obligations.find((o) => o.task === "old-artifact" && o.step === "sinal")?.status,
+    "finished-without-deposit",
+  );
+  assert.ok(codes(fresh.findings).includes("finished-without-deposit"));
+});
+
+test("repair A3: settled pieces past the declared total are accused in the fold, with or without declared names, and the missing count does not move", async () => {
+  const h = house("2026-12-21T08:00:00.000Z");
+  await h.write("coordinator", "workDeclared", {
+    task: "overfull",
+    seat: "builder",
+    piecesTotal: 2,
+    steps: [
+      { step: "sinal", dueAt: "2026-12-21T09:00:00.000Z", awaiting: ["workPieceDeposited"] },
+      { step: "deposito", dueAt: "2026-12-24T08:00:00.000Z", awaiting: ["workDeposited"] },
+    ],
+  });
+  for (const piece of ["a", "b", "c", "d"]) {
+    await h.write("builder", "workPieceDeposited", { task: "overfull", piece, pieceOutcome: "deposited" });
+  }
+  const folded = h.fold("2026-12-21T12:00:00.000Z");
+  const w = folded.work[0];
+  assert.deepEqual(w.piecesDeposited, ["a", "b", "c", "d"]);
+  assert.equal(w.piecesMissingCount, 0);
+  assert.deepEqual(w.piecesUndeclared, []);
+  const excess = folded.findings.filter((f) => f.code === "pieces-exceed-declared-total");
+  assert.equal(excess.length, 1);
+  assert.match(excess[0].detail, /4 pieces stand settled \(deposited or skipped\) against a declared piecesTotal of 2/);
+
+  // With declared names the same excess is accused too, on a
+  // hand-written log whose acts name a piece the declaration
+  // never did (the commit path refuses that act, which is why
+  // this half stands on hand-written records).
+  const hand: LogRecord[] = [
+    {
+      seq: 1, version: 1, at: "2026-12-19T08:00:00.000Z", seat: "coordinator",
+      transition: "workDeclared", slice: "work", baseVersion: 0,
+      payload: { task: "hand-excess", piecesTotal: 2, pieces: ["a", "b"] },
+      obligations: [
+        { name: "hand-excess-deposit", seat: "builder", dueAt: "2026-12-22T08:00:00.000Z", awaiting: ["workDeposited"], task: "hand-excess", step: "deposit" },
+      ],
+    },
+    ...["a", "b", "c"].map((piece, i): LogRecord => ({
+      seq: i + 2, version: i + 2, at: "2026-12-19T09:00:00.000Z", seat: "builder",
+      transition: "workPieceDeposited", slice: "work", baseVersion: i + 1,
+      payload: { task: "hand-excess", piece, pieceOutcome: "deposited" },
+    })),
+  ];
+  const reading = foldObligations("hand.jsonl", hand, { asOf: "2026-12-19T12:00:00.000Z" });
+  const handExcess = reading.findings.filter((f) => f.code === "pieces-exceed-declared-total");
+  assert.equal(handExcess.length, 1);
+  assert.match(handExcess[0].detail, /3 pieces stand settled \(deposited or skipped\) against a declared piecesTotal of 2/);
+});
+
+test("repair A4: the example's deposit guard refuses a finishedAt before the stored startsAt, and a deposit at or after the start still commits", async () => {
+  const h = house("2026-12-21T08:00:00.000Z");
+  await h.write("coordinator", "workDeclared", {
+    task: "early-finish",
+    seat: "builder",
+    startsAt: "2026-12-21T08:00:00.000Z",
+    piecesTotal: 1,
+    steps: stepsOf("2026-12-21T09:00:00.000Z", "2026-12-24T08:00:00.000Z"),
+  });
+  await h.refuse(
+    "builder",
+    "workDeposited",
+    {
+      task: "early-finish",
+      finishedAt: "2026-12-20T08:00:00.000Z",
+      finishedAtProvenance: { source: "mtime-do-artefato", ref: "saida.md" },
+    },
+    /finishedAt 2026-12-20T08:00:00\.000Z falls before its declared start 2026-12-21T08:00:00\.000Z/,
+  );
+  // At the start itself the deposit stands, and a declaration
+  // that stored no startsAt is judged exactly as before.
+  await h.write("builder", "workDeposited", {
+    task: "early-finish",
+    finishedAt: "2026-12-21T08:00:00.000Z",
+    finishedAtProvenance: { source: "mtime-do-artefato", ref: "saida.md" },
+  });
+  await h.write("coordinator", "workDeclared", {
+    task: "no-start-stored",
+    seat: "builder",
+    piecesTotal: 1,
+    steps: stepsOf("2026-12-21T09:00:00.000Z", "2026-12-24T08:00:00.000Z"),
+  });
+  await h.write("builder", "workDeposited", {
+    task: "no-start-stored",
+    finishedAt: "2026-12-21T09:30:00.000Z",
+    finishedAtProvenance: { source: "relato", ref: "x" },
+  });
+});

@@ -164,6 +164,7 @@ export type ObligationFindingCode =
   | "unreadable-instant"
   | "finished-at-in-the-future"
   | "finished-at-before-start"
+  | "pieces-exceed-declared-total"
   | "deposit-without-provenance";
 
 export interface ObligationFinding {
@@ -294,10 +295,12 @@ function firstMatch(
   afterSeq: number,
   transitions: string[],
   subset?: Record<string, unknown>,
+  predicate?: (record: LogRecord) => boolean,
 ): LogRecord | null {
   for (const record of records) {
     if (record.seq <= afterSeq) continue;
     if (!transitions.includes(record.transition)) continue;
+    if (predicate && !predicate(record)) continue;
     if (payloadMatches(record.payload, subset)) return record;
   }
   return null;
@@ -319,6 +322,19 @@ const namedString = (value: unknown): string | null =>
 function isPieceAct(record: LogRecord): boolean {
   const p = payloadOf(record);
   return Boolean(namedString(p.task) && namedString(p.piece) && namedString(p.pieceOutcome));
+}
+
+// A work deposit act: a record on the task that carries a
+// finishedAt. Together with a piece act this is the only shape
+// that can satisfy a work step, so bureaucracy on the task, a
+// rescheduled deadline above all, cannot close a step by naming
+// the task in a transition the step happens to await.
+function isDepositAct(record: LogRecord): boolean {
+  return "finishedAt" in payloadOf(record);
+}
+
+function satisfiesWorkStep(record: LogRecord): boolean {
+  return isPieceAct(record) || isDepositAct(record);
 }
 
 // One task's records, gathered before the obligations are judged,
@@ -488,6 +504,38 @@ function gatherWork(records: LogRecord[]): WorkGroup[] {
         } else {
           group.trustedFinishedMs = finishedMs;
         }
+      }
+    }
+
+    // Settled pieces past the declared total are an excess the
+    // fold accuses, with names declared or not. The count is
+    // judged on the latest act per piece, the same reading
+    // readWork gives the pieces themselves.
+    const declaredNamesForTotal =
+      Array.isArray(payload.pieces) && payload.pieces.every((x) => namedString(x))
+        ? [...new Set(payload.pieces as string[])]
+        : null;
+    const piecesTotalForExcess =
+      Number.isInteger(payload.piecesTotal) && (payload.piecesTotal as number) >= 1
+        ? (payload.piecesTotal as number)
+        : (declaredNamesForTotal?.length ?? null);
+    if (piecesTotalForExcess !== null) {
+      const latestOutcome = new Map<string, string>();
+      for (const act of group.pieceActs) {
+        const p = payloadOf(act);
+        latestOutcome.set(p.piece as string, p.pieceOutcome as string);
+      }
+      const settledCount = [...latestOutcome.values()].filter(
+        (outcome) => outcome === "deposited" || outcome === "skipped",
+      ).length;
+      if (settledCount > piecesTotalForExcess) {
+        group.findings.push(
+          workFinding(
+            group,
+            "pieces-exceed-declared-total",
+            `${settledCount} pieces stand settled (deposited or skipped) against a declared piecesTotal of ${piecesTotalForExcess} for work "${task}"; the fold keeps the pieces it found and accuses the excess rather than presenting ${settledCount} of ${piecesTotalForExcess} as if the count agreed`,
+          ),
+        );
       }
     }
     return group;
@@ -712,7 +760,17 @@ export function foldObligations(
       const awaiting = Array.isArray(o.awaiting) ? o.awaiting : [];
       const task = namedString(o.task);
       const group = groupOf(record, task);
-      const matched = firstMatch(read, record.seq, awaiting, o.matchPayload);
+      // A work step (an obligation carrying a task) is satisfied
+      // only by a piece act or a work deposit act, whatever
+      // transition its awaiting names. An ordinary obligation,
+      // with no task, keeps the plain match it always had.
+      const matched = firstMatch(
+        read,
+        record.seq,
+        awaiting,
+        o.matchPayload,
+        task !== null ? satisfiesWorkStep : undefined,
+      );
       // The task's deposit closes its steps too, whichever act came
       // first. The step's own act keeps the credit when it stands.
       const depositRecord =
@@ -735,7 +793,21 @@ export function foldObligations(
       const artifact = namedString(o.artifact);
       const artifactReading =
         pastDue && consequence === "check-artifact-first" && artifact ? probe(artifact) : null;
-      const undeposited = Boolean(pastDue && artifactReading?.exists);
+      // An artifact stamped before the work began is not this
+      // work's finish. It does not convert the step; the step
+      // reads overdue and the finding names the pre-existing
+      // artifact and its stamp. No stamp, or a stamp at or after
+      // the start, converts the way it always did.
+      const artifactStampMs = artifactReading?.at ? parseInstant(artifactReading.at) : null;
+      const workStartMs = startsAt !== null ? parseInstant(startsAt) : Date.parse(record.at);
+      const artifactPredatesWork = Boolean(
+        artifactReading?.exists &&
+          artifactStampMs !== null &&
+          workStartMs !== null &&
+          !Number.isNaN(workStartMs) &&
+          artifactStampMs < workStartMs,
+      );
+      const undeposited = Boolean(pastDue && artifactReading?.exists && !artifactPredatesWork);
       const overdue = pastDue && !undeposited;
       const isWorkDeposit = Boolean(group && depositRecord && depositRecord.seq === group.depositRecord?.seq);
       const judgedMs = depositRecord
@@ -831,7 +903,9 @@ export function foldObligations(
         // which is the one move a check-artifact-first step told
         // them not to make first.
         const consequenceText =
-          consequence === "check-artifact-first" && artifact
+          artifactPredatesWork && artifact
+            ? `; the step said to check the artifact first and ${artifact} already existed before the work began, stamped ${artifactReading?.at}, before the work's start ${startsAt ?? record.at}, so it is not this work's finish and the seat is the next question`
+            : consequence === "check-artifact-first" && artifact
             ? artifactReading
               ? `; the step said to check the artifact first and ${artifact} is not there${artifactReading.detail ? ` (${artifactReading.detail})` : ""}, so the seat is the next question`
               : `; the step said to check the artifact first, so check ${artifact} before asking ${seat}, because this reading had no disk to probe`

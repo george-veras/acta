@@ -109,7 +109,7 @@ const WorkState = {
 };
 
 const declarationOf = (slice: unknown, task: string) =>
-  (slice as { declarations: { task: string; piecesTotal: number; pieces: string[] }[] }).declarations.find(
+  (slice as { declarations: { task: string; piecesTotal: number; pieces: string[]; startsAt?: string }[] }).declarations.find(
     (d) => d.task === task,
   );
 
@@ -294,7 +294,12 @@ export const obligationsConfig = defineActa({
         return {
           declarations: [
             ...(slice as { declarations: unknown[] }).declarations,
-            { task: p.task, piecesTotal: p.piecesTotal, pieces: p.pieces ?? [] },
+            {
+              task: p.task,
+              piecesTotal: p.piecesTotal,
+              pieces: p.pieces ?? [],
+              ...(p.startsAt ? { startsAt: p.startsAt } : {}),
+            },
           ],
         };
       },
@@ -362,8 +367,12 @@ export const obligationsConfig = defineActa({
       guard: (slice, payload) => {
         const problem = workDepositProblem(payload);
         if (problem) return problem;
-        const p = payload as { task: string };
-        if (!declarationOf(slice, p.task)) return `task "${p.task}" stands declared nowhere`;
+        const p = payload as { task: string; finishedAt: string };
+        const declared = declarationOf(slice, p.task);
+        if (!declared) return `task "${p.task}" stands declared nowhere`;
+        if (declared.startsAt && Date.parse(p.finishedAt) < Date.parse(declared.startsAt)) {
+          return `work "${p.task}" finishedAt ${p.finishedAt} falls before its declared start ${declared.startsAt}; a deposit cannot finish work before the work began, so name the instant the work actually finished`;
+        }
         return true;
       },
       apply: (slice) => slice,
