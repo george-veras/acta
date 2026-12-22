@@ -9,6 +9,8 @@ import {
   ageOf,
   awaitingHeading,
   decisionBoard,
+  decisionsHistoryData,
+  decisionsHistoryStamp,
   historyFacets,
   historyHtml,
   historyMatches,
@@ -19,6 +21,7 @@ import {
   waitsBlockHtml,
   readDecisionsArchive,
   recentBlockHtml,
+  renderDecisionsHistoryHtml,
   renderDecisionsHtml,
   type DecisionsArchive,
 } from "../src/decisions-page.ts";
@@ -314,11 +317,70 @@ test("the page keeps the queue first and folds the history below it", () => {
   assert.ok(html.indexOf("Recently answered") < html.indexOf("Complete history (2 answered decisions)"));
   assert.match(html, /<details class="dp-history"/);
   assert.doesNotMatch(html, /<details class="dp-history" open/);
-  // First paint carries the whole history and the controls.
-  assert.match(html, /A decision the import missed\?/);
+  // First paint carries the history's count, summary and
+  // controls, and names where the history lives. The rows
+  // themselves travel only when the reader opens the section,
+  // which is what keeps the queue light; the tests below pin
+  // both readings of the rows.
+  assert.doesNotMatch(html, /A decision the import missed\?/);
   assert.match(html, /id="dp-q"/);
   assert.match(html, /All areas/);
+  assert.match(html, /The 2 answered decisions load when you open this section/);
+  assert.match(html, /href="\/decisions\/history"/);
+});
+
+test("the queue travels whole and the log behind it does not travel at all", () => {
+  const heavy: LogRecord[] = Array.from({ length: 2000 }, (_, i) => ({
+    ...record(100 + i, "actRecorded", { note: "x".repeat(400), task: `t-${i}` }),
+    slice: "work",
+  }));
+  const page = renderDecisionsHtml("/tmp/operation.jsonl", LOG, { answerPath: "/agora/answer", archive: ARCHIVE });
+  const grown = renderDecisionsHtml("/tmp/operation.jsonl", [...LOG, ...heavy], { answerPath: "/agora/answer", archive: ARCHIVE });
+  // Two thousand work records move the entry count and nothing
+  // else a reader downloads.
+  assert.ok(Math.abs(grown.length - page.length) < 200, `${page.length} grew to ${grown.length}`);
+  assert.ok(!grown.includes("x".repeat(100)), "work records ride the decisions page");
+  assert.ok(!grown.includes('"records"'), "the log still rides embedded");
+  assert.ok(!grown.includes("O contexto inteiro"), "the frozen archive still rides the queue");
+  // What awaits the owner is whole in both paints.
+  const data = JSON.parse(/id="acta-data">([^<]+)</.exec(grown)![1].replaceAll("\\u003c", "<"));
+  assert.equal(data.entries, 2005);
+  assert.deepEqual(data.board.open, decisionBoard(LOG).open);
+  assert.equal(data.board.recent.length, 1);
+  assert.equal(data.board.recent[0].label, "Option B, as tapped");
+  assert.ok(!("detail" in data.board.recent[0]) && !("options" in data.board.recent[0]), "the recent block carries history fields");
+  assert.equal(data.history.count, 2);
+  assert.match(grown, /The premise, named in full\./);
+  assert.match(grown, /shape=signal/, "the page still wakes on the full envelope");
+});
+
+test("the history data is one form of the rows, and its stamp moves only with a decision", () => {
+  const data = decisionsHistoryData(LOG, ARCHIVE);
+  assert.equal(data.entries, LOG.length);
+  assert.deepEqual(data.answered, decisionBoard(LOG).answered);
+  assert.equal(data.archive, ARCHIVE);
+  assert.deepEqual(
+    historyRows(data.answered, data.archive).map((r) => r.decision),
+    ["answered-one", "never-imported"],
+  );
+  const checkpoint = { ...record(6, "actRecorded", { note: "still working" }), slice: "work" };
+  const declared = record(7, "decisionDeclared", { decision: "fresh", question: "New?", options: [] });
+  const answered = record(8, "decisionAnswered", { decision: "fresh", option: "a" });
+  // A checkpoint and even a new open decision change no history
+  // row, so neither may make a page pull the history again.
+  assert.equal(decisionsHistoryStamp([...LOG, checkpoint, declared], ARCHIVE), data.stamp);
+  assert.notEqual(decisionsHistoryStamp([...LOG, declared, answered], ARCHIVE), data.stamp);
+  assert.notEqual(decisionsHistoryStamp(LOG, null), data.stamp);
+});
+
+test("the standalone history page carries every row and no script", () => {
+  const html = renderDecisionsHistoryHtml("/tmp/operation.jsonl", LOG, { archive: ARCHIVE });
+  assert.match(html, /complete history \(2 answered decisions\)/);
+  assert.match(html, /A decision the import missed\?/);
+  assert.match(html, /O contexto inteiro/);
   assert.match(html, /2 of 2 answered decisions shown/);
+  assert.ok(!html.includes("<script"), "the no-scripting reading carries a script");
+  assert.match(html, /href="\/decisions"/);
 });
 
 // Waits in the owner's name, beside the decisions. Every

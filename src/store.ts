@@ -10,6 +10,17 @@ function metaOf(record: LogRecord): ApplyMeta {
   return { seq: record.seq, version: record.version, at: record.at, seat: record.seat };
 }
 
+// A corrupt sidecar fails closed, and it fails with its class
+// and its path named: a raw SyntaxError out of the store tells
+// the operator neither which book broke nor where it stands.
+function readBook<T>(path: string, kind: string): Record<string, T> {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as Record<string, T>;
+  } catch (caught) {
+    throw new Error(`the ${kind} book at ${path} is unreadable: ${(caught as Error).message}`);
+  }
+}
+
 export type ProposeResult =
   | { ok: true; version: number; record: LogRecord }
   | { ok: false; reason: string };
@@ -146,6 +157,7 @@ export class Acta {
   private dlBook: Map<string, DeadlineRecord>;
   private dlPath: string | null;
   private lockPath: string | null;
+  private logPath: string | null;
   private lockDepth: number;
   private logSize: number | null;
   private dlStamp: string | null;
@@ -164,6 +176,7 @@ export class Acta {
     this.version = 0;
     this.seq = 0;
     this.log = options.logPath ? new Log(options.logPath) : null;
+    this.logPath = options.logPath ?? null;
     this.now = options.now ?? (() => new Date());
     this.queue = Promise.resolve();
     this.fxQueue = Promise.resolve();
@@ -187,17 +200,11 @@ export class Acta {
     // acts, so a long-lived instance never walls the others out.
     this.withLock(() => {
       if (this.fxPath && existsSync(this.fxPath)) {
-        const parsed = JSON.parse(readFileSync(this.fxPath, "utf8")) as Record<
-          string,
-          EffectRunRecord
-        >;
+        const parsed = readBook<EffectRunRecord>(this.fxPath, "effects");
         for (const [key, value] of Object.entries(parsed)) this.fxBook.set(key, value);
       }
       if (this.dlPath && existsSync(this.dlPath)) {
-        const parsed = JSON.parse(readFileSync(this.dlPath, "utf8")) as Record<
-          string,
-          DeadlineRecord
-        >;
+        const parsed = readBook<DeadlineRecord>(this.dlPath, "deadlines");
         for (const [key, value] of Object.entries(parsed)) this.dlBook.set(key, value);
       }
       if (this.log) {
@@ -308,10 +315,7 @@ export class Acta {
   // own newest record for a key is at least as fresh as the disk's.
   private refreshEffectsFromDisk(): void {
     if (!this.fxPath || !existsSync(this.fxPath)) return;
-    const parsed = JSON.parse(readFileSync(this.fxPath, "utf8")) as Record<
-      string,
-      EffectRunRecord
-    >;
+    const parsed = readBook<EffectRunRecord>(this.fxPath, "effects");
     for (const [key, value] of Object.entries(parsed)) {
       if (!this.fxBook.has(key)) this.fxBook.set(key, value);
     }
@@ -340,10 +344,7 @@ export class Acta {
   // writers from clobbering each other's registrations.
   private refreshDeadlinesFromDisk(): void {
     if (!this.dlPath || !existsSync(this.dlPath)) return;
-    const parsed = JSON.parse(readFileSync(this.dlPath, "utf8")) as Record<
-      string,
-      DeadlineRecord
-    >;
+    const parsed = readBook<DeadlineRecord>(this.dlPath, "deadlines");
     for (const [name, disk] of Object.entries(parsed)) {
       const mine = this.dlBook.get(name);
       if (!mine) {
@@ -511,6 +512,8 @@ export class Acta {
         seat,
         transition: transitionName,
         version,
+        ...(this.logPath ? { logPath: this.logPath } : {}),
+        ...(this.dlPath ? { deadlinesPath: this.dlPath } : {}),
       });
       if (verdict !== true) return { ok: false, reason: `guard refused: ${verdict}` };
     }

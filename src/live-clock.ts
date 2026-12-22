@@ -31,6 +31,19 @@
 // full travels only when the fold actually moved, or when the
 // serve restarted and every held tag went stale with it.
 //
+// A page that only needs to know the log moved does not need the
+// log. The full events stream carries the fold and every record
+// on connect and again on every change, uncompressed, which is
+// the right shape for the explorer and a heavy one for a page
+// whose own body is small: on 2026-12-20 that envelope was
+// 5,040,333 bytes while the decisions it woke were two cards.
+// Such a page names eventsPath "/events?shape=signal", gets the
+// entry count and nothing else, and answers a moved count with
+// the conditional refetch it already owes the poll floor. It
+// also names currentEntries and acceptData, because a page that
+// renders a derivation the server folded holds no records to
+// count or replace.
+//
 // One derivation, two forms, in the checkpoints-view discipline:
 // liveReading below is the typed form, and LIVE_CLOCK_SCRIPT
 // carries its mirror together with the machinery (the stream, the
@@ -108,13 +121,19 @@ export function liveReading(input: LiveClockInput): LiveReading {
   return { state: live ? "live" : "stale", mode, lastUpdateAt, silenceMs, reopenStream, seal };
 }
 
-// The script both pages embed. A page calls startLiveClock with
-// four hooks: currentRecords() returns the records it renders,
-// accept(fresh) renders a new set, atTop() says whether the reader
-// sits at the top (the only place a code reload may happen), and
-// beforeReload() lets the page keep its place across the reload.
-// Acceptance is change-only (a fresh set equal in length and last
-// version is ignored), so an idle page does no DOM work.
+// The script the live pages embed. A page calls startLiveClock
+// with its hooks: currentRecords() returns the records it
+// renders and accept(fresh) renders a new set, or, for a page
+// rendering a server-folded derivation, currentEntries() returns
+// the log count its body names and acceptData(data) renders the
+// fresh embedded data of a refetch. atTop() says whether the
+// reader sits at the top (the only place a code reload may
+// happen), beforeReload() lets the page keep its place across
+// the reload, and eventsPath may name the signal shape of the
+// stream. Record acceptance is change-only (a fresh set equal in
+// length and last version is ignored), and a data page only
+// renders when the conditional refetch actually brought a body,
+// so an idle page does no DOM work either way.
 export const LIVE_CLOCK_SCRIPT = `const LIVE_HEARTBEAT_MS = ${HEARTBEAT_MS};
 const LIVE_STALE_AFTER_MS = ${STALE_AFTER_MS};
 const LIVE_PENDING_NOTE = ${JSON.stringify(PENDING_NOTE)};
@@ -176,8 +195,12 @@ function startLiveClock(hooks) {
     }
     return false;
   }
+  function entriesNow() {
+    if (typeof hooks.currentEntries === "function") return hooks.currentEntries();
+    return hooks.currentRecords().length;
+  }
   function offer(fresh) {
-    if (!Array.isArray(fresh)) return;
+    if (!Array.isArray(fresh) || typeof hooks.accept !== "function") return;
     const current = hooks.currentRecords();
     const lastVersion = current.length ? current[current.length - 1].version : 0;
     const freshVersion = fresh.length ? fresh[fresh.length - 1].version : 0;
@@ -207,11 +230,12 @@ function startLiveClock(hooks) {
       const doc = new DOMParser().parseFromString(await response.text(), "text/html");
       const dataEl = doc.getElementById("acta-data");
       if (!dataEl) return;
-      const fresh = JSON.parse(dataEl.textContent).records;
+      const freshData = JSON.parse(dataEl.textContent);
       clock.lastPollAt = Date.now();
       const meta = doc.querySelector('meta[name="acta-surface"]');
       if (noteSurface(meta ? meta.content : null)) return;
-      offer(fresh);
+      if (typeof hooks.acceptData === "function") hooks.acceptData(freshData);
+      else offer(freshData.records);
     } catch {
       return;
     } finally {
@@ -225,7 +249,7 @@ function startLiveClock(hooks) {
     source = null;
     clock.streamOpenedAt = Date.now();
     try {
-      source = new EventSource("/events");
+      source = new EventSource(hooks.eventsPath || "/events");
     } catch {
       return;
     }
@@ -233,14 +257,21 @@ function startLiveClock(hooks) {
       let envelope;
       try { envelope = JSON.parse(event.data); } catch { return; }
       clock.lastStreamAt = Date.now();
-      offer(envelope.records);
+      if (Array.isArray(envelope.records) && typeof hooks.accept === "function") {
+        offer(envelope.records);
+      } else if (typeof envelope.entries === "number" && envelope.entries !== entriesNow()) {
+        // The signal shape: the stream said the log moved and
+        // carried none of it, so the conditional refetch brings
+        // this page's own small body, and only that.
+        refetch();
+      }
       renderSeal();
     };
     source.addEventListener("ping", (event) => {
       clock.lastStreamAt = Date.now();
       let ping = null;
       try { ping = JSON.parse(event.data); } catch { ping = null; }
-      if (ping && typeof ping.entries === "number" && ping.entries !== hooks.currentRecords().length) refetch();
+      if (ping && typeof ping.entries === "number" && ping.entries !== entriesNow()) refetch();
       renderSeal();
     });
   }

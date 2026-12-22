@@ -204,7 +204,7 @@ function decisionPresent(raw: unknown): GateReading {
 // The record's own validation: every field present, the launcher's
 // sidecar rules, and the birth payloads against the config's own
 // schemas, seats and guards over the current fold.
-function recordProblems(raw: Record<string, unknown>, config: ActaConfig, records: LogRecord[]): string[] {
+function recordProblems(raw: Record<string, unknown>, config: ActaConfig, records: LogRecord[], logPath: string): string[] {
   const problems: string[] = [];
   for (const [path, kind] of REQUIRED) {
     const v = at(raw, path);
@@ -247,6 +247,12 @@ function recordProblems(raw: Record<string, unknown>, config: ActaConfig, record
         seat: "launcher",
         transition: name,
         version: records.length,
+        // The same paths the commit would carry, because the
+        // store below is built from this very logPath. A dry
+        // validation with a poorer context than the commit
+        // proves a different program.
+        logPath,
+        deadlinesPath: logPath + ".deadlines.json",
       });
       if (verdict !== true) problems.push(`${name} refused by the config guard: ${verdict}`);
     }
@@ -541,7 +547,7 @@ export async function spawnFront(opts: SpawnOptions): Promise<SpawnOutcome> {
   } catch (caught) {
     return refuse("record", "fold", `source unreadable: the log ${logPath} failed to read: ${(caught as Error).message}`);
   }
-  const problems = recordProblems(raw as Record<string, unknown>, config, records);
+  const problems = recordProblems(raw as Record<string, unknown>, config, records, logPath);
   if (problems.length > 0) return refuse("record", "record-valid", `the record is refused before any act: ${problems.join("; ")}`, { problems });
   const r = raw as unknown as SpawnRecord;
 
