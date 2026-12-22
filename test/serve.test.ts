@@ -2,12 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { get } from "node:http";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { copyFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { serveLog } from "../src/serve.ts";
+import { fileVersion, serveLog } from "../src/serve.ts";
 import { inspectLog, renderInspectHtml } from "../src/inspect.ts";
 import { exploreLogLive, renderExploreHtml } from "../src/explore.ts";
 import { Log, type LogRecord } from "../src/log.ts";
@@ -831,6 +831,363 @@ test("conditional polls and gzip: unchanged inputs cost no body, changed ones tr
     assert.notEqual(String(moved.headers.etag), tag);
     assert.ok(moved.body.toString("utf8").includes("beta"));
     assert.equal((await raw(base, "/state.json", { "if-none-match": stateTag })).status, 200);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The queue behind one thread: the state fold is held by the
+// log's version, a conditional request is answered before any
+// fold, and the ping counts instead of folding. The counters
+// are the proof, because timing would only prove this machine.
+
+test("the state fold is reused over an unmoved log and refolded when it moves", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-cache-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha" })), "utf8");
+  let folds = 0;
+  let extras = 0;
+  const server = serveLog(
+    logPath,
+    () => ({ html: "<html><body>x</body></html>", entries: 0 }),
+    0,
+    (path) => {
+      folds += 1;
+      const records = new Log(path).readAll();
+      return { entries: records.length, state: { seqs: records.map((r) => r.seq) } };
+    },
+    () => {
+      extras += 1;
+      return { surface: "held" };
+    },
+  );
+  try {
+    const base = await baseUrl(server);
+    const first = await fetch(`${base}/state.json`);
+    const tag = first.headers.get("etag") ?? "";
+    const firstBody = (await first.json()) as Record<string, unknown>;
+    assert.equal(firstBody.entries, 1);
+    assert.equal(firstBody.surface, "held", "the extras ride in the held envelope");
+    assert.deepEqual(Object.keys(firstBody), ["logPath", "entries", "servedAt", "state", "surface"]);
+
+    await (await fetch(`${base}/state.json`)).text();
+    await (await fetch(`${base}/state.json`)).text();
+    assert.equal(folds, 1, "three answers over an unmoved log cost one fold");
+    assert.equal(extras, 1, "and the extras are not recomputed either");
+
+    const still = await fetch(`${base}/state.json`, { headers: { "if-none-match": tag } });
+    assert.equal(still.status, 304);
+    assert.equal(folds, 1, "the 304 is answered before any fold");
+
+    appendFileSync(logPath, lineOf(record(2, "deposit", "launcher", { session: "beta" })), "utf8");
+    const moved = await fetch(`${base}/state.json`, { headers: { "if-none-match": tag } });
+    assert.equal(moved.status, 200, "a moved log invalidates the held fold and the tag");
+    assert.equal(((await moved.json()) as Record<string, unknown>).entries, 2);
+    assert.equal(folds, 2, "exactly one refold for the move");
+    await (await fetch(`${base}/state.json`)).text();
+    assert.equal(folds, 2, "and the new fold is the one held now");
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a conditional page poll costs a stat, an unconditional one still renders fresh", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-cache-"));
+  const logPath = join(dir, "operation.jsonl");
+  const beside = join(dir, "beside.json");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha" })), "utf8");
+  writeFileSync(beside, "{}", "utf8");
+  let renders = 0;
+  const page = (path: string) => {
+    renders += 1;
+    return {
+      html: `<html><head></head><body>render ${renders}</body></html>`,
+      entries: new Log(path).readAll().length,
+      version: fileVersion(path, beside),
+    };
+  };
+  const server = serveLog(logPath, page, 0);
+  try {
+    const base = await baseUrl(server);
+    const first = await fetch(`${base}/`);
+    const tag = first.headers.get("etag") ?? "";
+    await first.text();
+    assert.equal(renders, 1);
+
+    const still = await fetch(`${base}/`, { headers: { "if-none-match": tag } });
+    assert.equal(still.status, 304);
+    assert.equal(renders, 1, "the poll over current inputs renders nothing");
+
+    const fresh = await fetch(`${base}/`);
+    assert.ok((await fresh.text()).includes("render 2"), "an unconditional request renders fresh, clock and all");
+
+    // The file beside the log moves on its own: the version the
+    // render named carries it, so the poll must fetch in full.
+    writeFileSync(beside, '{"moved": true}', "utf8");
+    const moved = await fetch(`${base}/`, { headers: { "if-none-match": tag } });
+    assert.equal(moved.status, 200, "a moved side input invalidates the page tag");
+    await moved.text();
+    assert.equal(renders, 3);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the ping counts the log instead of folding it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-cache-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha" })), "utf8");
+  let folds = 0;
+  const server = serveLog(
+    logPath,
+    () => ({ html: "<html><body>x</body></html>", entries: 0 }),
+    0,
+    (path) => {
+      folds += 1;
+      const records = new Log(path).readAll();
+      return { entries: records.length, state: {} };
+    },
+    undefined,
+    undefined,
+    { heartbeatMs: 30 },
+  );
+  try {
+    const base = await baseUrl(server);
+    const controller = new AbortController();
+    const stream = await fetch(`${base}/events`, { signal: controller.signal });
+    const reader = stream.body!.getReader();
+    const decoder = new TextDecoder();
+    let seen = "";
+    const deadline = Date.now() + 5000;
+    while ((seen.match(/event: ping/g) ?? []).length < 4 && Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      seen += decoder.decode(value, { stream: true });
+    }
+    controller.abort();
+    assert.ok((seen.match(/event: ping/g) ?? []).length >= 4, "pings arrived on the cadence");
+    assert.ok(seen.includes('"entries":1'), "each ping carries the count");
+    assert.equal(folds, 1, "the connect folded once and no ping folded again");
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a host page naming its inputs in the plain version shape still polls cheap", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-cache-"));
+  const logPath = join(dir, "operation.jsonl");
+  const beside = join(dir, "beside.json");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha" })), "utf8");
+  writeFileSync(beside, "{}", "utf8");
+  let renders = 0;
+  const plainVersion = (...paths: string[]) =>
+    paths
+      .map((path) => {
+        try {
+          const stat = statSync(path);
+          return `${path}:${stat.size}:${stat.mtimeMs}`;
+        } catch {
+          return `${path}:absent`;
+        }
+      })
+      .join("|");
+  const server = serveLog(logPath, (path) => {
+    renders += 1;
+    return { html: "<html><head></head><body>host</body></html>", entries: 1, version: plainVersion(path, beside) };
+  }, 0);
+  try {
+    const base = await baseUrl(server);
+    const first = await fetch(`${base}/`);
+    const tag = first.headers.get("etag") ?? "";
+    await first.text();
+    assert.equal((await fetch(`${base}/`, { headers: { "if-none-match": tag } })).status, 304);
+    assert.equal(renders, 1, "the plain shape revalidates without a render");
+    writeFileSync(beside, '{"moved": true}', "utf8");
+    assert.equal((await fetch(`${base}/`, { headers: { "if-none-match": tag } })).status, 200);
+    assert.equal(renders, 2, "and a moved input still invalidates it");
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a write during the render does not freeze the old page behind a 304", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-cache-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha" })), "utf8");
+  let renders = 0;
+  let wrote = false;
+  const server = serveLog(logPath, (path) => {
+    renders += 1;
+    const records = new Log(path).readAll();
+    if (!wrote) {
+      wrote = true;
+      appendFileSync(path, lineOf(record(2, "deposit", "launcher", { session: "beta" })), "utf8");
+    }
+    // Version named after the read, the order the real pages use.
+    return { html: `<html><head></head><body>n=${records.length}</body></html>`, entries: records.length, version: fileVersion(path) };
+  }, 0);
+  try {
+    const base = await baseUrl(server);
+    const first = await fetch(`${base}/`);
+    const tag = first.headers.get("etag") ?? "";
+    assert.ok((await first.text()).includes("n=1"));
+    const poll = await fetch(`${base}/`, { headers: { "if-none-match": tag } });
+    assert.equal(poll.status, 200, "the poll after a mid-render write fetches in full");
+    assert.ok((await poll.text()).includes("n=2"), "and it carries the entry the render missed");
+    const quiet = await fetch(`${base}/`, { headers: { "if-none-match": poll.headers.get("etag") ?? "" } });
+    assert.equal(quiet.status, 304);
+    assert.equal(renders, 2, "the quiet poll is cheap again");
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a same-size rewrite with a new instant invalidates the held fold", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-cache-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha" })), "utf8");
+  let folds = 0;
+  const server = serveLog(logPath, () => ({ html: "<html><body>x</body></html>", entries: 0 }), 0, (path) => {
+    folds += 1;
+    const records = new Log(path).readAll();
+    return { entries: records.length, state: { session: (records[0].payload as { session: string }).session } };
+  });
+  try {
+    const base = await baseUrl(server);
+    assert.ok((await (await fetch(`${base}/state.json`)).text()).includes("alpha"));
+    const before = statSync(logPath);
+    writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "omega" })), "utf8");
+    assert.equal(statSync(logPath).size, before.size, "same size on purpose");
+    const later = new Date(before.mtimeMs + 5000);
+    utimesSync(logPath, later, later);
+    assert.ok((await (await fetch(`${base}/state.json`)).text()).includes("omega"), "the instant alone moves the version");
+    assert.equal(folds, 2);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a ping after an append counts the new entry without folding", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-cache-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha" })), "utf8");
+  let folds = 0;
+  const server = serveLog(logPath, () => ({ html: "<html><body>x</body></html>", entries: 0 }), 0, (path) => {
+    folds += 1;
+    return { entries: new Log(path).readAll().length, state: {} };
+  }, undefined, undefined, { heartbeatMs: 20 });
+  try {
+    const base = await baseUrl(server);
+    const controller = new AbortController();
+    const stream = await fetch(`${base}/events`, { signal: controller.signal });
+    const reader = stream.body!.getReader();
+    const decoder = new TextDecoder();
+    let seen = "";
+    const readUntil = async (needle: string) => {
+      const deadline = Date.now() + 5000;
+      while (!seen.includes(needle) && Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        seen += decoder.decode(value, { stream: true });
+      }
+    };
+    await readUntil("event: ping");
+    assert.equal(folds, 1);
+    // Corrupt the append so a fold would fail loudly: the ping
+    // still counts the line, which only the counting path can do.
+    appendFileSync(logPath, "not json\n", "utf8");
+    seen = "";
+    await readUntil('"entries":2');
+    controller.abort();
+    assert.ok(seen.includes('"entries":2'), "the ping counted the new line");
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the signal stream carries the count and none of the log, and folds nothing for it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-signal-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha", note: "x".repeat(2000) })), "utf8");
+  let folds = 0;
+  const server = serveLog(logPath, () => ({ html: "<html><body>x</body></html>", entries: 0 }), 0, (path) => {
+    folds += 1;
+    return { entries: new Log(path).readAll().length, state: { heavy: "y".repeat(2000) } };
+  }, undefined, undefined, { heartbeatMs: 60_000 });
+  const controller = new AbortController();
+  try {
+    const base = await baseUrl(server);
+    const stream = await fetch(`${base}/events?shape=signal`, { signal: controller.signal });
+    assert.equal(stream.headers.get("content-type"), "text/event-stream");
+    const reader = stream.body!.getReader();
+    const decoder = new TextDecoder();
+    let seen = "";
+    const readUntil = async (needle: string) => {
+      const deadline = Date.now() + 5000;
+      while (!seen.includes(needle) && Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        seen += decoder.decode(value, { stream: true });
+      }
+    };
+    await readUntil('"entries":1');
+    appendFileSync(logPath, lineOf(record(2, "deposit", "launcher", { session: "beta", note: "z".repeat(2000) })), "utf8");
+    await readUntil('"entries":2');
+    controller.abort();
+    assert.ok(seen.includes('"signal":true'), "the connect message is not a signal");
+    assert.ok(seen.includes('"entries":2'), "an append did not wake the signal");
+    assert.ok(!seen.includes("xxxx") && !seen.includes("yyyy"), "the log or the fold rode the signal");
+    assert.equal(folds, 0, "a signal-only serve folded the state");
+    const refused = await fetch(`${base}/events?shape=everything`);
+    assert.equal(refused.status, 400);
+    assert.match(await refused.text(), /unknown-shape/);
+  } finally {
+    controller.abort();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a data body travels as written, with the same tag, conditional answer and gzip as a page", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "acta-serve-data-"));
+  const logPath = join(dir, "operation.jsonl");
+  writeFileSync(logPath, lineOf(record(1, "deposit", "launcher", { session: "alpha" })), "utf8");
+  let renders = 0;
+  const server = serveLog(logPath, () => ({ html: "<html><body>x</body></html>", entries: 1 }), 0, undefined, undefined, {
+    "/data": (path) => {
+      renders += 1;
+      const records = new Log(path).readAll();
+      return {
+        body: JSON.stringify({ entries: records.length, rows: "r".repeat(4000) }) + "\n",
+        contentType: "application/json; charset=utf-8",
+        entries: records.length,
+        version: fileVersion(path),
+      };
+    },
+  });
+  try {
+    const base = await baseUrl(server);
+    const first = await fetch(`${base}/data`);
+    assert.equal(first.headers.get("content-type"), "application/json; charset=utf-8");
+    const tag = first.headers.get("etag") ?? "";
+    assert.ok(tag, "a data body earns no tag");
+    // The whole body parses: no served line, no tag meta, no markup.
+    assert.equal((await first.json()).entries, 1);
+    const quiet = await fetch(`${base}/data`, { headers: { "if-none-match": tag } });
+    assert.equal(quiet.status, 304);
+    assert.equal(renders, 1, "a quiet conditional data read rendered again");
+    appendFileSync(logPath, lineOf(record(2, "deposit", "launcher", { session: "beta" })), "utf8");
+    const moved = await fetch(`${base}/data`, { headers: { "if-none-match": tag } });
+    assert.equal(moved.status, 200, "a moved log answered from behind the old tag");
+    assert.equal((await moved.json()).entries, 2);
   } finally {
     server.close();
     rmSync(dir, { recursive: true, force: true });

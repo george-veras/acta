@@ -20,6 +20,19 @@ export interface GuardContext {
   seat: string;
   transition: string;
   version: number;
+  // Where the store actually writes, when it writes to disk at
+  // all. The store knows its own log and the deadline book beside
+  // it, and a guard that must read that book has no other honest
+  // source for the path: an environment variable left standing by
+  // a shell that staged the same task in a draft log is exactly
+  // the defect this closes, because the guard would then match
+  // coverage borrowed from the draft while the store commits to
+  // the real log, and the declaration is born with no book beside
+  // its destination. Both stay optional because an in-memory
+  // store has no path to name, and a guard written before them
+  // keeps ignoring the context.
+  logPath?: string;
+  deadlinesPath?: string;
 }
 
 export type Guard = (
