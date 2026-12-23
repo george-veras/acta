@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import type { ActaConfig, ApplyMeta, DeadlineDecl, EffectDecl } from "./config.ts";
-import { validate } from "./validate.ts";
+import type { ActaConfig, ApplyMeta, DeadlineDecl, EffectDecl, ObligationDecl } from "./config.ts";
+import { payloadMatches, validate } from "./validate.ts";
 import { Log, atomicWriteFileSync, type LogRecord, type Snapshot } from "./log.ts";
 import { FileLock, LockTimeoutError } from "./lock.ts";
 
@@ -121,19 +121,6 @@ interface DeadlineRecord extends DeadlineDecl {
   resolvedAtVersion?: number;
 }
 
-// Shallow payload matching for deadline satisfaction: every key of
-// the declared subset must be present in the record's payload with a
-// deeply equal value. No subset declared means any commit of the
-// awaited transition satisfies.
-function payloadMatches(payload: unknown, subset?: Record<string, unknown>): boolean {
-  if (!subset) return true;
-  if (typeof payload !== "object" || payload === null) return false;
-  const record = payload as Record<string, unknown>;
-  return Object.entries(subset).every(
-    ([key, value]) => JSON.stringify(record[key]) === JSON.stringify(value),
-  );
-}
-
 interface EffectRunRecord {
   status: "done" | "failed";
   at: string;
@@ -174,6 +161,7 @@ export class Acta {
   private lockDepth: number;
   private logSize: number | null;
   private dlStamp: string | null;
+  private obligationNames: Set<string>;
 
   constructor(config: ActaConfig, options: ActaOptions = {}) {
     this.config = config;
@@ -204,6 +192,7 @@ export class Acta {
     this.lockDepth = 0;
     this.logSize = null;
     this.dlStamp = null;
+    this.obligationNames = new Set();
     // Boot is a critical section: the log and both sidecar books are
     // read under the store lock, so the snapshot this instance folds
     // is one no other writer is halfway through replacing. The lock
@@ -234,6 +223,7 @@ export class Acta {
           // deadline satisfied before a restart is still satisfied
           // after it, with no bookkeeping to trust.
           for (const record of existing) this.markSatisfied(record);
+          for (const record of existing) this.noteObligations(record);
         }
       }
     });
@@ -315,6 +305,7 @@ export class Acta {
       this.version = record.version;
       this.seq = record.seq;
       this.markSatisfied(record);
+      this.noteObligations(record);
       this.scheduleEffects(record);
     }
   }
@@ -457,6 +448,7 @@ export class Acta {
     this.state = staged;
     this.version = outcome.record.version;
     this.seq = outcome.record.seq;
+    this.noteObligations(outcome.record);
     this.markSatisfied(outcome.record);
     this.scheduleEffects(outcome.record);
     return { ok: true, version: this.version, record: outcome.record };
@@ -477,6 +469,7 @@ export class Acta {
     payload: unknown,
     baseVersion?: number,
     token?: string,
+    stagedObligationNames: Set<string> = new Set(),
   ): ProposeResult {
     const decl = this.config.transitions[transitionName];
     if (!decl) return { ok: false, reason: `unknown transition "${transitionName}"` };
@@ -533,6 +526,19 @@ export class Acta {
       at: this.now().toISOString(),
       seat,
     };
+    // The obligations this transition creates are judged before
+    // apply runs, and a bad one refuses the whole transition. The
+    // state never holds the cause without the duty: red checks with
+    // nobody named to repair them cannot be written at all, which
+    // is a different thing from writing them and hoping a watcher
+    // notices the empty chair later.
+    let obligations: ObligationDecl[] | undefined;
+    if (decl.obligations) {
+      const declared = decl.obligations(structuredClone(payload), meta);
+      const problem = this.obligationProblem(transitionName, declared, stagedObligationNames);
+      if (problem) return { ok: false, reason: problem };
+      if (declared.length > 0) obligations = structuredClone(declared);
+    }
     const next = decl.apply(structuredClone(current), structuredClone(payload), meta);
     const sliceCheck = validate(next, this.config.slices[decl.slice].schema, `slice "${decl.slice}"`);
     if (!sliceCheck.ok) {
@@ -541,6 +547,14 @@ export class Acta {
         reason: `transition "${transitionName}" produced an invalid slice: ${sliceCheck.errors.join("; ")}`,
       };
     }
+    // Names staged earlier in this unit count as taken, even
+    // though nothing has appended yet: a batch that declared the
+    // same obligation twice would otherwise write two records
+    // claiming one identity, and the fold would have to guess
+    // which duty the name means. A refused unit discards the set
+    // with its staging, so no name is burned by work that never
+    // landed.
+    for (const obligation of obligations ?? []) stagedObligationNames.add(obligation.name);
     const record: LogRecord = {
       seq: meta.seq,
       version: meta.version,
@@ -550,6 +564,7 @@ export class Acta {
       slice: decl.slice,
       payload: structuredClone(payload),
       baseVersion: version,
+      ...(obligations ? { obligations } : {}),
     };
     staged[decl.slice] = next;
     return { ok: true, version: record.version, record };
@@ -711,6 +726,7 @@ export class Acta {
     let version = this.version;
     let seq = this.seq;
     const records: LogRecord[] = [];
+    const stagedObligationNames = new Set<string>();
     for (const [index, item] of unit.transitions.entries()) {
       let outcome: ProposeResult;
       try {
@@ -723,6 +739,7 @@ export class Acta {
           item.payload,
           item.baseVersion,
           item.token,
+          stagedObligationNames,
         );
       } catch (caught) {
         // A guard or apply that throws refuses its unit as data,
@@ -769,6 +786,7 @@ export class Acta {
     this.state = staged;
     this.version = version;
     this.seq = seq;
+    for (const record of records) this.noteObligations(record);
     try {
       for (const record of records) this.markSatisfied(record);
     } catch (caught) {
@@ -790,6 +808,68 @@ export class Acta {
     }
     for (const record of records) this.scheduleEffects(record);
     return { id, ok: true, deadlines: registered, records };
+  }
+
+  private noteObligations(record: LogRecord): void {
+    for (const obligation of record.obligations ?? []) {
+      if (typeof obligation?.name === "string") this.obligationNames.add(obligation.name);
+    }
+  }
+
+  // Why a transition's obligations cannot stand, or null when they
+  // can. Every check here is a state the fold would otherwise have
+  // to report forever: a duty with no seat, a seat nobody declared,
+  // a due instant no clock can read, a deposit transition that does
+  // not exist, and a name already used. Names stay unique across
+  // the whole log on purpose. Deadline names get freed on
+  // resolution and the discharge guard then needs stamps to tell
+  // one session's death from another's under a reused name; an
+  // obligation's name is its identity in every later reading, so
+  // the log keeps it for good.
+  private obligationProblem(transitionName: string, declared: unknown, stagedObligationNames: Set<string> = new Set()): string | null {
+    if (!Array.isArray(declared)) {
+      return `transition "${transitionName}" obligations must be a list`;
+    }
+    const inThisRecord = new Set<string>();
+    for (const raw of declared) {
+      const o = raw as Partial<ObligationDecl> | null;
+      if (typeof o !== "object" || o === null) {
+        return `transition "${transitionName}" declares an obligation that is not an object`;
+      }
+      if (typeof o.name !== "string" || o.name.trim() === "") {
+        return `transition "${transitionName}" declares an obligation with no name`;
+      }
+      if (this.obligationNames.has(o.name) || stagedObligationNames.has(o.name) || inThisRecord.has(o.name)) {
+        return `obligation "${o.name}" already stands in the log; a name is an obligation's identity and the log does not reuse it`;
+      }
+      inThisRecord.add(o.name);
+      if (typeof o.seat !== "string" || o.seat.trim() === "") {
+        return `obligation "${o.name}" has no seat; work that belongs to nobody cannot be written, so name the seat that owes it`;
+      }
+      if (!(o.seat in this.config.seats)) {
+        return `obligation "${o.name}" names seat "${o.seat}", which the configuration does not declare`;
+      }
+      if (typeof o.dueAt !== "string" || Number.isNaN(Date.parse(o.dueAt))) {
+        return `obligation "${o.name}" has an unparseable dueAt`;
+      }
+      if (!Array.isArray(o.awaiting) || o.awaiting.length === 0) {
+        return `obligation "${o.name}" awaits no deposit transition; a duty nothing can close is not an obligation`;
+      }
+      for (const transition of o.awaiting) {
+        if (!(transition in this.config.transitions)) {
+          return `obligation "${o.name}" awaits undeclared transition "${transition}"`;
+        }
+      }
+      for (const transition of o.successor?.transitions ?? []) {
+        if (!(transition in this.config.transitions)) {
+          return `obligation "${o.name}" names undeclared successor transition "${transition}"`;
+        }
+      }
+      if (o.successor && (!Array.isArray(o.successor.transitions) || o.successor.transitions.length === 0)) {
+        return `obligation "${o.name}" declares a successor with no transitions`;
+      }
+    }
+    return null;
   }
 
   // Register a deadline against the current version. Refusals come

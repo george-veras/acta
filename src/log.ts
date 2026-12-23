@@ -1,3 +1,4 @@
+import type { ObligationDecl } from "./config.ts";
 import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 
 // Write a whole file so no reader ever sees it half written: the
@@ -25,6 +26,11 @@ export interface LogRecord {
   slice: string;
   payload: unknown;
   baseVersion: number;
+  // The obligations this transition created, when it created any.
+  // Absent on every record written before obligations existed, and
+  // absent is the truth there: legacy records owe nothing the log
+  // can prove, which is exactly what the shadow reader measures.
+  obligations?: ObligationDecl[];
 }
 
 export interface Snapshot {

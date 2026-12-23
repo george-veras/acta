@@ -19,6 +19,15 @@
 // the current depth, the peak depth across the history, and the
 // age of the oldest unverified deposit, at the current version or
 // at any version with --to. Read only; it never writes.
+// acta obligations: the duties transitions created in the same act
+// that created them, folded from the log alone (src/obligations.ts):
+// overdue obligations, overdue work nothing took over, and, when a
+// replenishment spec is passed, stock below target with nobody
+// preparing. Read only. With --shadow it maps a log written before
+// obligations existed, in memory only, and puts what the fold would
+// have accused beside what the watcher actually wrote
+// (src/obligations-shadow.ts). Shadow writes nothing and retires no
+// clause.
 // acta serve: run the MCP server over stdio, serving one seat.
 // acta call: the one-shot client. Spawn the server for one seat,
 // propose one transition, print the outcome as JSON, and exit:
@@ -67,6 +76,11 @@
 //   acta inspect --config <config.ts> --log <log.jsonl> [--tail 10]
 //   acta replay  --config <config.ts> --log <log.jsonl> [--to <version>]
 //   acta backlog <log.jsonl> [--to <version>] [--now <iso>] [--json]
+//   acta obligations <log.jsonl> [--to <version>] [--now <iso>] [--json]
+//                [--target N --stock-enters T1,T2 --stock-leaves T3,T4
+//                 [--stock-key front] [--preparation-kind preparation]]
+//                [--shadow [--since <iso>] [--deposit-window-minutes N]
+//                 [--target N] [--min-interval-minutes N]]
 //   acta serve   --config <config.ts> --log <log.jsonl> --seat <seat>
 //   acta call    --config <config.ts> --log <log.jsonl> --seat <seat>
 //                --transition <name> --payload '<json>'
@@ -116,6 +130,8 @@ import { ANSWER_PATH, answerRoute, answerUnfitness } from "./answer.ts";
 import { spawnFront } from "./spawn.ts";
 import { coordinatorWatch, readContext } from "./coordinator-watch.ts";
 import { backlogLog, renderBacklogText } from "./backlog.ts";
+import { obligationsLog, renderObligationsText } from "./obligations.ts";
+import { renderShadowText, shadowLog } from "./obligations-shadow.ts";
 
 function arg(flag: string): string | undefined {
   const index = process.argv.indexOf(flag);
@@ -365,6 +381,85 @@ if (command === "backlog") {
   const asOf = now ?? (toVersion === undefined ? new Date().toISOString() : undefined);
   const backlog = backlogLog(target, { toVersion, asOf });
   console.log(process.argv.includes("--json") ? JSON.stringify(backlog, null, 2) : renderBacklogText(backlog));
+  process.exit(0);
+}
+
+// The obligations form: a log path and no config, like the
+// backlog's, because obligations stand on the records themselves.
+// The replenishment spec is the operation's data and arrives as
+// flags; without it the reading covers the obligations alone and
+// says nothing about stock it cannot see.
+if (command === "obligations") {
+  const positional = process.argv[3] && !process.argv[3].startsWith("--") ? process.argv[3] : undefined;
+  const target = positional ?? arg("--log");
+  if (!target) {
+    console.error("usage: acta obligations <log.jsonl> [--now <iso>] [--json] [--shadow [--since <iso>]]");
+    process.exit(2);
+  }
+  if (!existsSync(target)) {
+    console.error(`acta obligations: no log at ${target}`);
+    process.exit(2);
+  }
+  const now = arg("--now");
+  if (now !== undefined && Number.isNaN(Date.parse(now))) {
+    console.error(`acta obligations: --now must be an ISO instant, got ${now}`);
+    process.exit(2);
+  }
+  const number = (flag: string): number | undefined => {
+    const raw = arg(flag);
+    if (raw === undefined) return undefined;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < 0) {
+      console.error(`acta obligations: ${flag} must be a number, got ${raw}`);
+      process.exit(2);
+    }
+    return value;
+  };
+  if (process.argv.includes("--shadow")) {
+    const since = arg("--since");
+    if (since !== undefined && Number.isNaN(Date.parse(since))) {
+      console.error(`acta obligations: --since must be an ISO instant, got ${since}`);
+      process.exit(2);
+    }
+    const shadow = shadowLog(target, {
+      asOf: now ?? new Date().toISOString(),
+      since,
+      depositWindowMinutes: number("--deposit-window-minutes"),
+      targetDepth: number("--target"),
+      minIntervalMinutes: number("--min-interval-minutes"),
+    });
+    console.log(process.argv.includes("--json") ? JSON.stringify(shadow, null, 2) : renderShadowText(shadow));
+    process.exit(0);
+  }
+  const to = arg("--to");
+  const toVersion = to === undefined ? undefined : Number(to);
+  if (toVersion !== undefined && !Number.isInteger(toVersion)) {
+    console.error(`acta obligations: --to must be a version number, got ${to}`);
+    process.exit(2);
+  }
+  const targetDepth = number("--target");
+  const enters = arg("--stock-enters")?.split(",").filter(Boolean);
+  const leaves = arg("--stock-leaves")?.split(",").filter(Boolean);
+  if (targetDepth !== undefined && (!enters?.length || !leaves?.length)) {
+    console.error("acta obligations: --target needs --stock-enters and --stock-leaves, because a target without stock transitions measures nothing");
+    process.exit(2);
+  }
+  const reading = obligationsLog(target, {
+    toVersion,
+    asOf: now ?? (toVersion === undefined ? new Date().toISOString() : undefined),
+    ...(targetDepth !== undefined
+      ? {
+          replenishment: {
+            targetDepth,
+            enters: enters!,
+            leaves: leaves!,
+            stockKey: arg("--stock-key"),
+            preparationKind: arg("--preparation-kind"),
+          },
+        }
+      : {}),
+  });
+  console.log(process.argv.includes("--json") ? JSON.stringify(reading, null, 2) : renderObligationsText(reading));
   process.exit(0);
 }
 
